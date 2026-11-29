@@ -12,7 +12,6 @@ from test_service import _LLM, _BlockingProvider, _config, _Context, _invocation
 from maitu_photo.compression import compress_image
 from maitu_photo.models import ImageTask, ReferenceAsset, TaskReference, TaskStatus
 from maitu_photo.runtime import InvocationError, ReferenceJobContext, invocation_context
-from maitu_photo.selection import SelectionResult
 from maitu_photo.service import PhotoStudioError, PhotoStudioService
 from maitu_photo.storage import StorageError
 
@@ -30,6 +29,7 @@ def _tags() -> dict:
 def _assert_no_delivery(ctx: _Context) -> None:
     assert ctx.send.images == []
     assert ctx.send.texts == []
+    assert ctx.send.messages == []
     assert ctx.maisaka.context.append_calls == []
     assert ctx.maisaka.proactive.trigger_calls == []
 
@@ -110,7 +110,7 @@ async def test_webui_import_duplicate_and_retag_finish_without_chat_or_planner(t
         assert asset.source_path.read_bytes() == compress_image(_png("blue")).data
         assert not (service.payloads.root / f"{task.id}.json").exists()
         assert not (service.payloads.upload_root / f"{task.id}.bin").exists()
-        with pytest.raises(StorageError, match="已经完成"):
+        with pytest.raises(StorageError, match="失败或已取消"):
             service.retry_task(task.id)
 
         duplicate = _submit(service)
@@ -286,21 +286,20 @@ async def test_notification_retry_and_direct_delivery_fail_closed_even_with_a_st
     result.write_bytes(_png("green"))
     task = service.storage.create_task(
         ImageTask(
-            kind="notification_retry",
+            kind="photo",
             scope_key="webui:gallery" if guard == "scope" else "stream:chat",
             stream_id="chat",
             request={guard: "webui" if guard == "origin" else "none"} if guard != "scope" else {},
             status=TaskStatus.RUNNING,
             result_path=result,
-            result_metadata={"notification_retry": True},
+            result_metadata={"notification_retry": True, "image_sent": True},
         )
     )
     try:
         await service._deliver(task)
-        await service._notify_success(task)
-        await service._notify_failure(task.id, "fake failure")
         await service._handle_task(task)
         saved = service.storage.get_task(task.id)
+        await service._notify_planner(saved)
         assert saved.status == TaskStatus.SENT and saved.planner_notified_at is None
         assert "notification_retry" not in saved.result_metadata
         _assert_no_delivery(ctx)
@@ -327,7 +326,7 @@ async def test_legacy_completed_reference_notification_retry_never_becomes_plann
         saved = service.storage.get_task(task.id)
         assert saved.status == TaskStatus.SENT and saved.planner_notified_at is None
         assert "notification_retry" not in saved.result_metadata
-        with pytest.raises(StorageError, match="已经完成"):
+        with pytest.raises(StorageError, match="失败或已取消"):
             service.retry_task(task.id)
         assert ctx.llm.calls == []
         _assert_no_delivery(ctx)
@@ -399,90 +398,55 @@ def _guard_task(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["photo", "scene_photo", "image"])
-async def test_shared_busy_guard_covers_references_held_by_selector_across_await(tmp_path: Path, kind: str) -> None:
-    ctx = _Context([])
-    config = _config()
-    config.references.auto_extract_missing = False
-    service = PhotoStudioService(ctx, config, tmp_path)
-    person = _guard_asset(service, "person")
+async def test_shared_guard_releases_unused_candidates_after_planning(tmp_path: Path) -> None:
+    service = PhotoStudioService(_Context([]), _config(), tmp_path)
     outfit = _guard_asset(service, "outfit")
-    scene = _guard_asset(service, "scene")
-    unselected_outfit = _guard_asset(service, "outfit", "red")
-    unselected_scene = _guard_asset(service, "scene", "red")
+    other = _guard_asset(service, "other")
+    unrelated = _guard_asset(service, "outfit", "red")
     started, release = asyncio.Event(), asyncio.Event()
     provider = _BlockingProvider(_png("green"))
     service._provider = provider
 
     class HoldingSelector:
-        async def select(self, **kwargs):
-            # Model the real selector's continuity/candidate objects, captured
-            # before its auxiliary model call yields control to administration.
-            held_outfit = service.gallery.require(outfit.id) if kwargs["allow_outfit"] else None
-            held_scene = service.gallery.require(scene.id) if kwargs["allow_scene"] else None
+        async def candidates(self, **kwargs):
+            return [outfit, other]
+
+        async def plan(self, **kwargs):
             started.set()
             await release.wait()
-            return SelectionResult(
-                outfit=held_outfit,
-                scene=held_scene,
-                scene_signature="guard-room",
-                scene_eligible=True,
-                reasons={},
-            )
+            return {
+                "prompt_template": "保留 [[r1]] 的外套。",
+                "attachments": [{"marker": "r1", "source": "gallery", "label": outfit.name,
+                                 "roles": ["outfit"], "usage": "外套", "sha256": outfit.sha256,
+                                 "asset_id": outfit.id, "photo_id": ""}],
+                "backfill_allowed": [],
+            }, {}
 
     service.selector = HoldingSelector()
-    task = _guard_task(service, kind=kind, payload={"description": "fake selection"})
+    task = await service.submit_photo(_invocation(), description="试拍")
     worker = asyncio.create_task(_run_next(service))
     try:
         await asyncio.wait_for(started.wait(), timeout=3)
-        assert service.storage.list_task_references(task.id) == []
-        protected = [scene, unselected_scene] + ([person, outfit, unselected_outfit] if kind == "photo" else [])
-        for asset in protected:
+        for asset in (outfit, other):
             with pytest.raises(ValueError, match="生图任务使用"):
                 service.ensure_reference_idle(asset.id)
-            assert asset.reference_path.is_file()
-        if kind != "photo":
-            service.ensure_reference_idle(person.id)
-            service.ensure_reference_idle(outfit.id)
+        service.ensure_reference_idle(unrelated.id)
         release.set()
         await asyncio.wait_for(provider.started.wait(), timeout=3)
-        assert {item.role for item in service.storage.list_task_references(task.id)} == {"person", "outfit", "scene"}
-        # Once committed role records exist, unselected candidates are no longer
-        # locked, even though the image provider itself is still running.
-        service.ensure_reference_idle(unselected_outfit.id)
-        service.ensure_reference_idle(unselected_scene.id)
+        assert [item.asset_id for item in service.storage.list_task_references(task.id)] == [outfit.id]
+        service.ensure_reference_idle(other.id)
         with pytest.raises(ValueError, match="生图任务使用"):
-            service.ensure_reference_idle(scene.id)
+            service.ensure_reference_idle(outfit.id)
         provider.release.set()
         await asyncio.wait_for(worker, timeout=3)
         assert service.storage.get_task(task.id).status == TaskStatus.SENT
-        for asset in (person, outfit, scene):
-            service.ensure_reference_idle(asset.id)
+        service.ensure_reference_idle(outfit.id)
     finally:
         release.set()
         provider.release.set()
         if not worker.done():
             worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
-        await service.close()
-
-
-@pytest.mark.asyncio
-async def test_queued_photo_protects_explicit_refs_and_implicit_person_but_not_unselected_candidates(
-    tmp_path: Path,
-) -> None:
-    service = PhotoStudioService(_Context([]), _config(), tmp_path)
-    person = _guard_asset(service, "person")
-    outfit = _guard_asset(service, "outfit")
-    scene = _guard_asset(service, "scene")
-    unrelated = _guard_asset(service, "outfit", "red")
-    try:
-        service.submit_photo(_invocation(), description="queued", outfit_id=outfit.id, scene_id=scene.id)
-        for asset in (person, outfit, scene):
-            with pytest.raises(ValueError, match="生图任务使用"):
-                service.ensure_reference_idle(asset.id)
-        service.ensure_reference_idle(unrelated.id)
-    finally:
         await service.close()
 
 
@@ -535,38 +499,6 @@ async def test_shared_guard_reads_legacy_reference_targets_and_person_versions_f
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["photo", "scene_photo", "image"])
-@pytest.mark.parametrize("status", [TaskStatus.QUEUED, TaskStatus.RUNNING])
-async def test_shared_guard_respects_optouts_and_configuration(tmp_path: Path, kind: str, status: TaskStatus) -> None:
-    config = _config()
-    config.references.require_person_reference = False
-    service = PhotoStudioService(_Context([]), config, tmp_path)
-    assets = [_guard_asset(service, category) for category in ("person", "outfit", "scene")]
-    try:
-        task = _guard_task(
-            service,
-            kind=kind,
-            status=status,
-            payload={
-                "use_person_reference": False,
-                "use_outfit_reference": False,
-                "use_scene_reference": False,
-            },
-        )
-        for asset in assets:
-            service.ensure_reference_idle(asset.id)
-        service.storage.set_task_status(task.id, TaskStatus.CANCELLED)
-        config.references.person_reference_enabled = False
-        config.references.outfit_reference_enabled = False
-        config.references.scene_reference_enabled = False
-        _guard_task(service, kind=kind, status=status, payload={})
-        for asset in assets:
-            service.ensure_reference_idle(asset.id)
-    finally:
-        await service.close()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("status", [TaskStatus.SENT, TaskStatus.FAILED, TaskStatus.CANCELLED])
 async def test_terminal_tasks_do_not_block_reference_mutation_even_with_corrupt_payloads(
     tmp_path: Path, status: TaskStatus
@@ -608,7 +540,7 @@ async def test_registered_final_roles_protect_only_actual_refs_not_payload_or_ot
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["photo", "reference_retag", "reference_import"])
+@pytest.mark.parametrize("kind", ["reference_retag", "reference_import"])
 @pytest.mark.parametrize("fault", ["missing", "corrupt", "bad_shape"])
 async def test_unknown_active_payload_fails_closed_without_hiding_unexpected_errors(
     tmp_path: Path,

@@ -46,10 +46,7 @@ _SENSITIVE_FIELD_NAMES = frozenset(
 )
 
 
-def redact_text(value: object, *, limit: int = 500) -> str:
-    """Return a bounded diagnostic string without common credential shapes."""
-
-    text = str("" if value is None else value).replace("\r", " ").replace("\n", " ")
+def redact_secrets(text: str) -> str:
     text = re.sub(r"(?i)(?:sk|key|token)-[A-Za-z0-9._~-]{8,}", "[REDACTED]", text)
     text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1[REDACTED]", text)
     text = re.sub(
@@ -58,10 +55,15 @@ def redact_text(value: object, *, limit: int = 500) -> str:
         r"\1[REDACTED]",
         text,
     )
-    text = re.sub(r"(?i)([?&](?:api[_-]?key|token|key)=)[^&\s]+", r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)([?&](?:api[_-]?key|token|key|signature|sig)=)[^&\s]+", r"\1[REDACTED]", text)
     text = re.sub(r"(?i)(https?://)[^\s/?#]*@", r"\1[REDACTED]@", text)
-    text = " ".join(text.split())
-    return text[:limit]
+    return text
+
+
+def redact_text(value: object, *, limit: int = 500) -> str:
+    """Return a bounded diagnostic string without common credential shapes."""
+
+    return " ".join(redact_secrets(str("" if value is None else value)).split())[:limit]
 
 
 def diagnostic_error(error: BaseException) -> str:

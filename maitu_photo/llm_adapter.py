@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from typing import Any, Awaitable, Callable
+
 import base64
 import json
 import re
-from typing import Any, Awaitable, Callable
+
+from .model_usage import host_tokens
+from .task_trace import chat_prompt_outline, task_step
 
 
 class LLMAdapterError(RuntimeError):
@@ -59,6 +64,7 @@ class MaiBotLLMAdapter:
         task_name: str = "",
         temperature: float | None = None,
         max_tokens: int | None = None,
+        trace_prompt: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         # Host 1.2.5 treats model= as [[models]].name once task_name is present.
         # Omit empty task_name so SDK keeps its default (utils); do not send model=.
@@ -71,11 +77,45 @@ class MaiBotLLMAdapter:
         normalized_task_name = task_name.strip()
         if normalized_task_name:
             generate_kwargs["task_name"] = normalized_task_name
-        if self._generate is not None:
-            return await self._generate(**generate_kwargs)
-        if self.ctx is None:
-            raise LLMAdapterError("MaiBot LLM 上下文尚未注入")
-        return await self.ctx.llm.generate(**generate_kwargs)
+        prompt_view = trace_prompt if trace_prompt is not None else (
+            prompt if isinstance(prompt, str) else chat_prompt_outline(prompt)
+        )
+        with task_step("调用辅助模型", 模型任务=normalized_task_name or "utils", 提示词=prompt_view,
+                       温度=temperature, 输出上限=max_tokens) as step:
+            usage = step["model_usage"] = {"kind": "auxiliary", "models": [], "tokens": {}}
+            if self._generate is not None:
+                result = await self._generate(**generate_kwargs)
+            else:
+                if self.ctx is None:
+                    raise LLMAdapterError("MaiBot LLM 上下文尚未注入")
+                result = await self.ctx.llm.generate(**generate_kwargs)
+            if isinstance(result, dict):
+                model = result.get("model_name") or result.get("model")
+                if isinstance(model, str) and model:
+                    usage["models"] = [model[:256]]
+                usage["tokens"] = host_tokens(result)
+                step["返回文本"] = result.get("response") or result.get("content")
+                if not result.get("success", True):
+                    raise LLMAdapterError("辅助模型返回调用失败")
+            return result
+
+    async def embed_texts(self, texts: list[str]) -> list[tuple[str, list[float]]]:
+        with task_step("计算文本嵌入", 模型任务="embedding", 输入文本=texts) as step:
+            usage = step["model_usage"] = {"kind": "embedding", "models": [], "tokens": {}, "input_texts": len(texts)}
+            result = await self.ctx.llm.embed(
+                texts=texts, max_concurrent=4, timeout_ms=self._rpc_timeout_ms,
+            )
+            if not result.get("success") or len(result.get("results", [])) != len(texts):
+                reason = result.get("error") or "返回向量数与输入数不一致"
+                raise LLMAdapterError(f"MaiBot 文本嵌入失败：{reason}")
+            vectors = [(row["model_name"], row["embedding"]) for row in result["results"]]
+            inputs_by_model = Counter(name[:256] for name, _ in vectors)
+            usage["models"] = [name for name in inputs_by_model if name]
+            usage["embedding_inputs_by_model"] = [
+                {"model": name, "input_texts": count} for name, count in inputs_by_model.items()
+            ]
+            step["模型与维度"] = [{"模型": name, "维度": len(vector)} for name, vector in vectors]
+            return vectors
 
     async def generate_json(
         self,

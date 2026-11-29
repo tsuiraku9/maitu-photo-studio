@@ -13,7 +13,7 @@ import hashlib
 import os
 import re
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,6 +29,7 @@ from .gallery import DuplicateReferenceError, ReferenceGallery
 from .llm_adapter import MaiBotLLMAdapter
 from .models import AssetStatus, ReferenceAsset, ReferenceCategory
 from .provider import GeneratedImage, OpenAICompatibleProvider, ProviderError
+from .task_trace import task_step
 
 MAX_REFERENCE_TARGET_BYTES = 480_000
 
@@ -88,6 +89,11 @@ class ReferencePrompts:
         "view, and a floor plan. Remove all people and text. Bedrooms, bathrooms, "
         "and living rooms are eligible; cafes and other public places are not."
     )
+    extract_other: str = "提取主物品，保留其尺寸比例、颜色、材质和造型。"
+    tag_other: str = (
+        '输出 JSON：{"type":"","appearance_summary":"","uses":[],"styles":[],"confidence":0.0}。'
+        "描述物品的颜色、造型和材质。"
+    )
     tag_person: str = (
         'Return only JSON with exactly this schema: {"appearance_summary":"","confidence":0}. '
         "appearance_summary must describe only face, hairstyle, skin tone, and apparent age; "
@@ -109,6 +115,8 @@ class ReferencePrompts:
             "generate_person_from_personality",
             "extract_outfit",
             "extract_scene",
+            "extract_other",
+            "tag_other",
             "tag_person",
             "tag_outfit",
             "tag_scene",
@@ -121,6 +129,7 @@ class ReferencePrompts:
             ReferenceCategory.PERSON: self.extract_person,
             ReferenceCategory.OUTFIT: self.extract_outfit,
             ReferenceCategory.SCENE: self.extract_scene,
+            ReferenceCategory.OTHER: self.extract_other,
         }[category]
 
     def tagging_for(self, category: ReferenceCategory) -> str:
@@ -128,6 +137,7 @@ class ReferencePrompts:
             ReferenceCategory.PERSON: self.tag_person,
             ReferenceCategory.OUTFIT: self.tag_outfit,
             ReferenceCategory.SCENE: self.tag_scene,
+            ReferenceCategory.OTHER: self.tag_other,
         }[category]
 
 
@@ -139,7 +149,7 @@ class ReferenceServiceConfig:
     auto_review_generated_references: bool = True
     review_min_confidence: float = 0.65
     max_references: Mapping[str, int] = field(
-        default_factory=lambda: {"person": 1, "outfit": 30, "scene": 20}
+        default_factory=lambda: {"person": 1, "outfit": 50, "scene": 50, "other": 50}
     )
     capacity_policy: str = "reject"
     tagging_task_name: str = "vlm"
@@ -165,7 +175,7 @@ class ReferenceServiceConfig:
             raise ValueError("review_min_confidence must be between 0 and 1")
         if self.capacity_policy not in {"reject", "evict_automatic"}:
             raise ValueError("capacity_policy must be reject or evict_automatic")
-        for category in ("person", "outfit", "scene"):
+        for category in ReferenceCategory:
             if int(self.max_references.get(category, 1)) < 1:
                 raise ValueError("reference capacity must be positive")
 
@@ -180,6 +190,7 @@ class TagValidationResult:
 
 
 _TAG_FIELDS: dict[ReferenceCategory, tuple[str, ...]] = {
+    ReferenceCategory.OTHER: ("type", "appearance_summary", "uses", "styles", "confidence"),
     ReferenceCategory.PERSON: (
         "appearance_summary",
         "confidence",
@@ -187,12 +198,14 @@ _TAG_FIELDS: dict[ReferenceCategory, tuple[str, ...]] = {
     ReferenceCategory.OUTFIT: (
         "type",
         "wearing_scenes",
+        "appearance_summary",
         "seasons",
         "styles",
         "confidence",
     ),
     ReferenceCategory.SCENE: (
         "room_type",
+        "appearance_summary",
         "privacy_eligible",
         "scene_signature",
         "confidence",
@@ -200,15 +213,17 @@ _TAG_FIELDS: dict[ReferenceCategory, tuple[str, ...]] = {
 }
 
 _LIST_FIELDS: dict[ReferenceCategory, frozenset[str]] = {
+    ReferenceCategory.OTHER: frozenset({"uses", "styles"}),
     ReferenceCategory.PERSON: frozenset(),
     ReferenceCategory.OUTFIT: frozenset({"wearing_scenes", "seasons", "styles"}),
     ReferenceCategory.SCENE: frozenset(),
 }
 
 _TEXT_FIELDS: dict[ReferenceCategory, frozenset[str]] = {
+    ReferenceCategory.OTHER: frozenset({"type", "appearance_summary"}),
     ReferenceCategory.PERSON: frozenset({"appearance_summary"}),
-    ReferenceCategory.OUTFIT: frozenset({"type"}),
-    ReferenceCategory.SCENE: frozenset({"room_type", "scene_signature"}),
+    ReferenceCategory.OUTFIT: frozenset({"type", "appearance_summary"}),
+    ReferenceCategory.SCENE: frozenset({"room_type", "scene_signature", "appearance_summary"}),
 }
 
 
@@ -251,13 +266,14 @@ def validate_reference_tags(
 
     if not partial:
         value = _normalize_legacy_tags(category, value)
-    expected = set(_TAG_FIELDS[category])
+    allowed = set(_TAG_FIELDS[category])
+    expected = allowed - {"appearance_summary"} if category in (ReferenceCategory.OUTFIT, ReferenceCategory.SCENE) else allowed
     actual = {key for key in value if isinstance(key, str)}
     errors: list[str] = []
     if len(actual) != len(value):
         errors.append("all tag field names must be strings")
     missing = sorted(expected - actual)
-    extra = sorted(actual - expected)
+    extra = sorted(actual - allowed)
     if missing and not partial:
         errors.append("missing fields: " + ", ".join(missing))
     if extra:
@@ -446,6 +462,7 @@ class ReferenceService:
         prepared_source: CompressionResult | None = None,
         replaces_asset_id: str | None = None,
         automatic_backfill: bool = False,
+        verify_extraction: Callable[[bytes, bytes], Awaitable[None]] | None = None,
     ) -> ReferenceAsset:
         """Generate the category's multi-angle reference board from an upload."""
 
@@ -458,6 +475,8 @@ class ReferenceService:
             size=size,
         )
         reference_result = await self._compress(generated.data)
+        if verify_extraction is not None:
+            await verify_extraction(source_result.data, reference_result.data)
         return await self._persist_new(
             category=category,
             name=name,
@@ -591,11 +610,10 @@ class ReferenceService:
         return category
 
     async def _compress(self, source: ImageSource) -> CompressionResult:
-        return await asyncio.to_thread(
-            compress_image,
-            source,
-            config=self.config.compression,
-        )
+        with task_step("整理参考图尺寸", 大小上限=self.config.compression.target_bytes) as step:
+            result = await asyncio.to_thread(compress_image, source, config=self.config.compression)
+            step.update({"宽度": result.width, "高度": result.height, "字节数": result.size})
+            return result
 
     async def _generate_reference(
         self,
@@ -634,7 +652,10 @@ class ReferenceService:
         if self._before_provider_request is not None:
             self._before_provider_request()
         try:
-            return await self.provider.generate(prompt, **kwargs)
+            with task_step("生成参考板", 提示词=prompt, 来源图片=source_bytes is not None) as step:
+                image = await self.provider.generate(prompt, **kwargs)
+                step.update({"格式": image.media_type, "字节数": len(image.data)})
+                return image
         except ProviderError as exc:
             # ProviderError messages are already redacted.  Preserve only the
             # stable category/status so task logs remain actionable without
@@ -677,7 +698,10 @@ class ReferenceService:
                 error_code="tagging_failed",
                 errors=("tagging model call failed",),
             )
-        return validate_reference_tags(category, result)
+        with task_step("校验参考图标签", 类别=category) as step:
+            validation = validate_reference_tags(category, result)
+            step.update({"标签": validation.tags, "格式有效": validation.schema_valid, "检查结果": validation.errors})
+            return validation
 
     async def _persist_new(
         self,
@@ -717,6 +741,9 @@ class ReferenceService:
         )
         effective = self._effective_tagging(category, tagging, manual.tags)
         effective = self._review_tagging(effective)
+        if automatic_backfill and not effective.selectable:
+            with task_step("审核自动补库标签", 类别=category, 标签=effective.tags, 审核结果=effective.error_code):
+                raise ReferenceTagValidationError(effective.errors)
         status = self._status_for(effective)
         token = uuid4().hex
         source_path = self._artifact_path("sources", category, token)
@@ -924,6 +951,7 @@ class ReferenceService:
             ReferenceCategory.PERSON: "3x2_person_sheet",
             ReferenceCategory.OUTFIT: "2x2_outfit_sheet",
             ReferenceCategory.SCENE: "2x2_scene_sheet_with_floor_plan",
+            ReferenceCategory.OTHER: "object_board",
         }[category]
 
 

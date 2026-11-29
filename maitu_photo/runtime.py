@@ -8,9 +8,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
-from .continuity import make_scope_key
-
-
 class InvocationError(ValueError):
     """Raised when the host invocation does not contain required context."""
 
@@ -126,7 +123,7 @@ def invocation_context(kwargs: Mapping[str, Any]) -> InvocationContext:
         raise InvocationError("当前调用缺少 stream_id")
     return InvocationContext(
         stream_id=stream_id,
-        scope_key=make_scope_key(group_id=group_id or None, stream_id=stream_id),
+        scope_key=f"stream:{stream_id}",
         user_id=user_id,
         group_id=group_id or None,
         message_id=message_id,

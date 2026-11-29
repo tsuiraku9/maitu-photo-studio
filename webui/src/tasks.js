@@ -2,11 +2,24 @@
   "use strict";
   const U = window.PhotoUI;
   const { $, element, button } = U;
+  const tokenLabels = {
+    input_tokens: "输入 Token",
+    output_tokens: "输出 Token",
+    total_tokens: "总 Token",
+    cached_input_tokens: "缓存命中 Token",
+    uncached_input_tokens: "缓存未命中 Token",
+    input_text_tokens: "输入文字 Token",
+    input_image_tokens: "输入图片 Token",
+    output_text_tokens: "输出文字 Token",
+    output_image_tokens: "输出图片 Token",
+  };
   let filters = { status: "", origin: "", kind: "", task_id: "", offset: 0, limit: 12 };
   let galleryFilters = {};
   let items = [];
   let total = 0;
   let task = null;
+  let traceTaskId = "";
+  let traceSignature = "";
   let generation = 0;
   let detailGeneration = 0;
   let loading = false;
@@ -49,8 +62,8 @@
       identity.append(element("p", { class: "mono", title: taskId(entry) }, taskId(entry).slice(0, 12)), element("p", { class: "help" }, originLabel(entry)));
       const operation = element("td", {}, taskLabel(entry));
       const state = element("td");
-      state.append(element("span", { class: `badge status-${entry.status}` }, U.taskStatuses[entry.status] || "未知状态"), element("p", { class: "help" }, entry.paid_request_started ? "模型请求已开始，可能已计费" : "尚未标记模型请求开始"));
-      if (entry.delivery_status === "sent") state.append(element("p", { class: "help" }, entry.notification_failed ? "图片已投递 · 通知失败" : entry.planner_notified ? "图片已投递 · 已通知" : "图片已投递"));
+      state.append(element("span", { class: `badge status-${entry.status}` }, entry.backfill_skipped ? "已跳过" : U.taskStatuses[entry.status] || "未知状态"), element("p", { class: "help" }, entry.paid_request_started ? "模型请求已开始，可能已计费" : "尚未标记模型请求开始"));
+      if (entry.delivery_status === "sent") state.append(element("p", { class: "help" }, "照片已发送"));
       if (entry.error) state.append(element("p", { class: "task-error" }, String(entry.error)));
       const assetCell = element("td");
       if (entry.asset_id) assetCell.append(element("p", { class: "mono" }, `素材：${entry.asset_id}`));
@@ -62,9 +75,8 @@
       const created = element("td", {}, U.formatTime(entry.created_at));
       const actions = element("td");
       const toolbar = element("div", { class: "toolbar" });
-      toolbar.append(button("详情", () => openTask(taskId(entry)), { disabled: U.busy }));
-      if (entry.origin !== "webui") toolbar.append(element("span", { class: "help" }, "只读"));
-      else {
+      toolbar.append(button("详情与过程", () => openTask(taskId(entry)), { disabled: U.busy }));
+      if (entry.origin === "webui") {
         const cancel = button("取消", () => mutateTask("cancel", entry), { "data-mutate": "", class: "danger" });
         const retry = button("重试", () => mutateTask("retry", entry), { "data-mutate": "" });
         U.unavailable(cancel, !canMutate(entry, "cancel"));
@@ -80,8 +92,64 @@
     $("task-total").textContent = String(total);
     updatePagination();
   }
+  function appendMetadata(list, label, value) {
+    const detail = element("dd");
+    detail.append(value);
+    list.append(element("dt", {}, label), detail);
+  }
   function metadata(label, value) {
-    $("task-metadata").append(element("dt", {}, label), element("dd", {}, value));
+    appendMetadata($("task-metadata"), label, value);
+  }
+  function renderUsage(usage) {
+    const note = $("task-usage-note");
+    const list = $("task-usage-tokens");
+    const models = $("task-usage-models");
+    list.replaceChildren();
+    models.replaceChildren();
+    if (!usage?.calls) {
+      note.textContent = "此任务暂无模型用量记录。";
+      return;
+    }
+    note.textContent = usageSummary(usage, "共");
+    renderUsageTokens(list, usage);
+    for (const group of usage.by_model) {
+      const panel = element("div", { class: "model-usage-group" });
+      const name = group.models.join("、") || "模型未返回";
+      const breakdown = element("dl", { class: "metadata" });
+      renderUsageTokens(breakdown, group);
+      panel.append(element("h4", {}, group.models.length > 1 ? `${name}（批次合计）` : name));
+      panel.append(element("p", { class: "help" }, usageSummary(group, "参与")), breakdown);
+      models.append(panel);
+    }
+  }
+  function usageSummary(usage, prefix) {
+    const parts = [`${prefix} ${usage.calls} 次调用`];
+    parts.push(usage.calls_with_tokens ? `${usage.calls_with_tokens} 次提供 Token 用量` : "Token 用量未提供");
+    if (usage.embedding_texts) parts.push(`${usage.embedding_texts} 条嵌入输入`);
+    return parts.join(" · ");
+  }
+  function renderUsageTokens(list, usage) {
+    if (!usage.calls_with_tokens) return;
+    for (const [field, label] of Object.entries(tokenLabels)) {
+      const metric = usage.tokens[field];
+      if (!metric && !["input_tokens", "output_tokens", "total_tokens"].includes(field)) continue;
+      const value = metric ? `${metric.count.toLocaleString("zh-CN")} · ${metric.calls} 次调用` : "未提供";
+      appendMetadata(list, label, value);
+    }
+  }
+  function modelUsageDetails(usage) {
+    const list = element("dl", { class: "metadata" });
+    appendMetadata(list, "模型", usage.models.join("、") || "未返回");
+    if (usage.input_texts !== undefined) appendMetadata(list, "嵌入输入", `${usage.input_texts} 条`);
+    if (usage.embedding_inputs_by_model?.length > 1) {
+      const inputs = usage.embedding_inputs_by_model.map(({ model, input_texts }) => `${model || "模型未返回"} · ${input_texts} 条`);
+      appendMetadata(list, "各模型输入", inputs.join("\n"));
+    }
+    for (const [field, label] of Object.entries(tokenLabels)) {
+      if (Object.hasOwn(usage.tokens, field)) appendMetadata(list, label, usage.tokens[field].toLocaleString("zh-CN"));
+    }
+    if (!Object.keys(usage.tokens).length) appendMetadata(list, "Token 用量", "未提供");
+    return list;
   }
   function renderDetail() {
     if (!task) return;
@@ -89,15 +157,33 @@
     metadata("任务号", taskId(task));
     metadata("处理方式", taskLabel(task));
     metadata("来源", originLabel(task));
-    metadata("任务状态", U.taskStatuses[task.status] || "未知状态");
-    metadata("图片投递", ({ sent: "已成功投递", failed: "投递失败", pending: "等待投递", none: "此任务不投递图片" })[task.delivery_status] || "暂无记录");
-    metadata("Planner 通知", task.notification_failed ? "通知失败，图片投递状态见上方" : task.planner_notified ? "已通知" : "尚未通知或未启用");
-    metadata("模型请求", task.paid_request_started ? "已经开始，可能已产生费用" : "尚未标记开始；不代表重试免费");
+    metadata("任务状态", task.backfill_skipped ? "已跳过" : U.taskStatuses[task.status] || "未知状态");
+    metadata("图片投递", ({ sent: "已发送", failed: "发送失败", pending: "等待发送", awaiting_receipt: "回执待确认", none: "结果保存在图库" })[task.delivery_status] || "暂无记录");
+    metadata("模型请求", task.paid_request_started ? "已开始" : "未开始");
     metadata("素材号", task.asset_id || "暂无");
     metadata("素材状态", task.asset_status ? U.assetStatuses[task.asset_status] || "未知状态" : "暂无");
     metadata("批次号", task.batch_id || "不是批量任务");
-    if (task.parent_task_id) metadata("父任务", task.parent_task_id);
-    if (Array.isArray(task.references)) metadata("使用参考图", task.references.filter((entry) => entry.asset_id).map((entry) => `${U.categories[entry.role] || entry.role}：${entry.asset_id}`).join("\n") || "未使用参考图");
+    if (task.parent_task_id) {
+      const openSource = button(task.parent_task_id, () => openTask(task.parent_task_id), { class: "mono" });
+      metadata(task.kind === "photo" ? "来源成片" : "来源任务", openSource);
+    }
+    if (task.backfill_task_ids?.length) {
+      const links = element("div", { class: "row" });
+      for (const id of task.backfill_task_ids) links.append(button(id, () => openTask(id), { class: "mono" }));
+      metadata("补库任务", links);
+    }
+    if (Array.isArray(task.image_attachments)) {
+      const sources = { gallery: "图库", chat: "聊天", tool: "工具结果", history: "当天成片", queued_source: "来源成片" };
+      const entries = task.image_attachments.map((entry) => {
+        const roles = entry.roles.map((role) => U.categories[role] || role).join("、");
+        return [`图 ${entry.number}`, sources[entry.source], entry.label, roles, entry.usage].filter(Boolean).join(" · ");
+      });
+      metadata("使用参考图", entries.join("\n") || "未使用参考图");
+    } else {
+      if (Array.isArray(task.references)) metadata("使用参考图", task.references.filter((entry) => entry.asset_id).map((entry) => `${U.categories[entry.role] || entry.role}：${entry.asset_id}${entry.usage ? ` · ${entry.usage}` : ""}`).join("\n") || "未使用参考图");
+      if (task.source_use) metadata("成片参考用途", task.source_use);
+    }
+    if (task.planning_completed) metadata("视觉策划", "已完成");
     if (task.output_image?.original_kb !== undefined) {
       metadata("图片大小", `${Number(task.output_image.original_kb).toFixed(2)} KB → ${Number(task.output_image.size_kb).toFixed(2)} KB`);
       metadata("发送压缩", task.output_image.enabled ? task.output_image.compressed ? "已压缩" : "未超限，原样发送" : "沿用原图（历史策略）");
@@ -108,9 +194,89 @@
     if (task.updated_at) metadata("更新时间", U.formatTime(task.updated_at));
     $("task-detail-error").hidden = !task.error;
     $("task-detail-error").textContent = task.error ? String(task.error) : "";
-    $("task-readonly").hidden = task.origin === "webui";
     $("task-paid-note").hidden = !task.paid_request_started;
     updateDetailControls();
+  }
+  async function readStepSection(id, stepId, section, panel) {
+    let offset = 0;
+    const chunks = [];
+    while (offset !== null) {
+      const result = await U.query("tasks", "step", { task_id: id, step_id: stepId, section, offset });
+      if (!panel.isConnected || !task || taskId(task) !== id) return null;
+      chunks.push(result.content);
+      offset = result.next_offset;
+    }
+    return JSON.parse(chunks.join(""));
+  }
+  function renderStepFields(container, fields) {
+    for (const [label, value] of Object.entries(fields)) {
+      if (value === null || value === undefined) continue;
+      const entry = element("div", { class: "trace-field" });
+      entry.append(element("strong", {}, label === "model_usage" ? "模型用量" : label));
+      if (label === "model_usage") {
+        entry.append(modelUsageDetails(value));
+      } else if (Array.isArray(value) && value.length && value.every((item) => item?.role && item.content !== undefined)) {
+        for (const message of value) {
+          entry.append(element("p", { class: "help" }, ({ system: "系统", user: "输入", assistant: "模型" })[message.role] || message.role));
+          entry.append(element("pre", {}, Array.isArray(message.content) ? message.content.join("\n\n") : message.content));
+        }
+      } else if (label === "请求参数" && U.plainObject(value)) {
+        renderStepFields(entry, value);
+      } else {
+        entry.append(element("pre", {}, typeof value === "string" ? value : JSON.stringify(value, null, 2)));
+      }
+      container.append(entry);
+    }
+  }
+  function renderSteps(id, steps) {
+    const signature = JSON.stringify(steps);
+    if (id === traceTaskId && signature === traceSignature) return;
+    const list = $("task-steps");
+    const opened = id === traceTaskId ? new Set([...list.querySelectorAll("details[open]")].map((node) => node.dataset.step)) : new Set();
+    traceTaskId = id;
+    traceSignature = signature;
+    list.replaceChildren();
+    $("task-steps-empty").hidden = steps.length > 0;
+    for (const step of steps) {
+      const item = element("li");
+      const details = element("details", { class: "trace-step", "data-step": String(step.id) });
+      const summary = element("summary");
+      const state = ({ running: "进行中", completed: "已完成", failed: "失败", interrupted: "已中断" })[step.status];
+      summary.append(element("span", { class: "trace-title" }, step.title));
+      summary.append(element("span", { class: `badge status-${step.status}` }, state));
+      summary.append(element("time", { class: "help", datetime: step.started_at }, U.formatTime(step.started_at)));
+      const panel = element("div", { class: "trace-content" });
+      details.append(summary, panel);
+      item.append(details);
+      list.append(item);
+      let loadingStep = false;
+      let loaded = false;
+      details.addEventListener("toggle", async () => {
+        if (!details.open || loadingStep || loaded) return;
+        loadingStep = true;
+        panel.textContent = "正在读取步骤…";
+        try {
+          const [input, output] = await Promise.all([
+            readStepSection(id, step.id, "input", panel),
+            readStepSection(id, step.id, "output", panel),
+          ]);
+          if (!input || !output) return;
+          panel.replaceChildren();
+          for (const [heading, fields] of [["输入", input], ["输出", output]]) {
+            if (Object.keys(fields).length === 0) continue;
+            panel.append(element("h4", {}, heading));
+            renderStepFields(panel, fields);
+          }
+          if (!panel.childNodes.length) panel.textContent = "此步骤记录了执行时间与状态。";
+          loaded = true;
+        } catch (error) {
+          panel.textContent = U.message(error);
+        } finally {
+          loadingStep = false;
+        }
+      });
+      details.open = opened.has(String(step.id));
+    }
   }
   async function readDetail(id) {
     const current = ++detailGeneration;
@@ -119,19 +285,23 @@
     if (!U.plainObject(result.task) || taskId(result.task) !== id) throw new Error("任务详情响应与查询不一致。");
     task = result.task;
     renderDetail();
+    renderUsage(result.model_usage);
+    renderSteps(id, Array.isArray(result.steps) ? result.steps : []);
     return task;
   }
   async function openTask(id) {
     if (U.busy) return;
     $("task-result-image").hidden = true;
-    $("task-preview-note").textContent = "预览按需加载，不调用模型。";
-    try { if (await readDetail(id)) $("task-dialog").showModal(); }
+    $("task-preview-note").textContent = "点击加载成片预览。";
+    try { if (await readDetail(id) && !$("task-dialog").open) $("task-dialog").showModal(); }
     catch (error) { U.notify(U.message(error), true); }
   }
   function closeTask() {
     if (U.busy) return;
     detailGeneration += 1;
     task = null;
+    traceTaskId = "";
+    $("task-steps").replaceChildren();
     $("task-dialog").close();
   }
   async function loadPreview() {

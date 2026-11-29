@@ -10,18 +10,25 @@ import json
 import os
 import re
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from .backfill import BackfillObservation, BackfillReviewer, BackfillTarget, enabled_backfill_categories
 from .compression import HARD_MAX_TARGET_BYTES, CompressionConfig, CompressionResult
-from .config import PhotoPluginConfig
-from .continuity import ContinuityManager, normalize_scene_signature
+from .config import PhotoPluginConfig, StudioSection
 from .delivery import DeliveryImage, delivery_policy, prepare_delivery_image
-from .gallery import DuplicateReferenceError, ReferenceGallery, ReferenceVersionConflictError, file_sha256
+from .gallery import (
+    DuplicateReferenceError,
+    ReferenceCapacityError,
+    ReferenceGallery,
+    ReferenceVersionConflictError,
+    file_sha256,
+)
 from .llm_adapter import MaiBotLLMAdapter
 from .logging_utils import PluginEventLogger, diagnostic_error, redact_text
 from .models import (
+    BACKFILL_CATEGORIES,
     ImageTask,
     ReferenceAsset,
     ReferenceCategory,
@@ -29,7 +36,9 @@ from .models import (
     TaskStatus,
     utc_now,
 )
-from .prompts import PromptService
+from .photo_history import shooting_day_start
+from .planner import ToolResult, collect_context
+from .prompts import PromptService, PromptTemplateError, render_photo_prompt
 from .provider import GeneratedImage, OpenAICompatibleProvider, ProviderError
 from .reference_service import (
     ReferencePrompts,
@@ -37,10 +46,11 @@ from .reference_service import (
     ReferenceServiceConfig,
 )
 from .runtime import InvocationContext, ReferenceJobContext
-from .selection import ReferenceSelector, SelectionResult
+from .selection import PhotoReferenceInputs, ReferenceSelector
 from .sizes import kb_to_bytes
 from .storage import RecordNotFoundError, SQLiteStorage, StorageError
 from .task_manager import TaskManager
+from .task_trace import record_task, task_step
 
 
 class PhotoStudioError(RuntimeError):
@@ -53,6 +63,9 @@ class PermissionDeniedError(PhotoStudioError):
 
 class TaskAccessError(PhotoStudioError):
     pass
+
+
+_PENDING_REFERENCE_FIELDS = ("continuity_reference_ids", "candidate_reference_ids")
 
 
 class TaskPayloadStore:
@@ -140,12 +153,6 @@ class PhotoStudioService:
         self.results_dir.mkdir(parents=True, exist_ok=True)
         self.storage = SQLiteStorage(self.data_dir / "maitu.sqlite3")
         self.gallery = ReferenceGallery(self.storage)
-        self.continuity = ContinuityManager(
-            self.storage,
-            ttl_hours=config.continuity.ttl_hours,
-            timezone_name=config.continuity.timezone,
-            same_local_day=config.continuity.same_local_day,
-        )
         self.prompts = PromptService(config.prompts)
         self.llm = MaiBotLLMAdapter(
             ctx,
@@ -156,13 +163,8 @@ class PhotoStudioService:
             enabled=config.logging.enabled,
             minimum_level=config.logging.minimum_level,
         )
-        self.selector = ReferenceSelector(
-            self.gallery,
-            self.continuity,
-            self.llm,
-            self.prompts,
-            config,
-        )
+        self.selector = ReferenceSelector(self.gallery, self.llm, config)
+        self.backfill = BackfillReviewer(self.selector, self.run_image_work)
         self.payloads = TaskPayloadStore(self.data_dir)
         self._provider: OpenAICompatibleProvider | None = None
         self._image_workers: set[asyncio.Task[Any]] = set()
@@ -338,12 +340,14 @@ class PhotoStudioService:
                         check_mutation=lambda task=scan_task: self._check_reference_mutation(task, {}),
                         after_persist=lambda asset, task=scan_task: self._record_reference_completion(task.id, asset),
                     )
-                    asset = await reference_service.import_reference(
-                        category,
-                        candidate,
-                        name=candidate.stem.strip() or f"startup-{category.value}",
-                        source_task_id=scan_task.id,
-                    )
+                    with record_task(self.storage, scan_task.id, self.config.openai.api_key):
+                        with task_step("启动时导入图库", 类别=category, 名称=candidate.stem):
+                            asset = await reference_service.import_reference(
+                                category,
+                                candidate,
+                                name=candidate.stem.strip() or f"startup-{category.value}",
+                                source_task_id=scan_task.id,
+                            )
                     attempted_drops.add(drop_key)
                     if candidate.resolve() != asset.reference_path.resolve():
                         candidate.unlink(missing_ok=True)
@@ -481,104 +485,65 @@ class PhotoStudioService:
             "errors": 0,
         }
 
-    def submit_scene_photo(
+    async def submit_photo(
         self,
         invocation: InvocationContext,
         *,
         description: str,
-        scene_hint: str = "",
-        scene_id: str = "",
-        use_scene_reference: bool | None = None,
-        force_new_scene: bool = False,
-        size: str = "",
-        model_id: str = "",
+        tool_results: tuple[ToolResult, ...] = (),
     ) -> ImageTask:
-        """Queue a phone-like photo that must not include the person reference."""
-
-        if not description.strip():
-            raise ValueError("description 不能为空")
-        payload = {
-            "description": description.strip(),
-            "scene_hint": scene_hint.strip(),
-            "scene_id": scene_id.strip(),
-            "use_scene_reference": use_scene_reference,
-            "force_new_scene": bool(force_new_scene),
-            "size": size.strip(),
-            "model_id": model_id.strip(),
-        }
-        return self._submit_generation("scene_photo", invocation, payload, description)
-
-    # Backward-compatible alias used by older tests and local scripts.
-    def submit_image(
-        self,
-        invocation: InvocationContext,
-        *,
-        prompt: str,
-        negative_prompt: str = "",
-        size: str = "",
-        model_id: str = "",
-        scene_hint: str = "",
-        scene_id: str = "",
-        use_scene_reference: bool | None = None,
-        force_new_scene: bool = False,
-    ) -> ImageTask:
-        del negative_prompt  # scene photos always use the shared negative prompt config
-        return self.submit_scene_photo(
-            invocation,
-            description=prompt,
-            scene_hint=scene_hint,
-            scene_id=scene_id,
-            use_scene_reference=use_scene_reference,
-            force_new_scene=force_new_scene,
-            size=size,
-            model_id=model_id,
+        description = description.strip()
+        settings = self.config.studio
+        if not description or len(description) > 4000:
+            raise ValueError("请用 1 至 4000 字描述本次拍摄意图。")
+        requested_at = utc_now()
+        day_start = shooting_day_start(requested_at, time.fromisoformat(settings.daily_start_time))
+        sent_photos = self.storage.sent_photos(
+            invocation.stream_id, min(day_start, requested_at - timedelta(days=1)), requested_at,
         )
-
-    def submit_photo(
-        self,
-        invocation: InvocationContext,
-        *,
-        description: str,
-        outfit_hint: str = "",
-        scene_hint: str = "",
-        accessory_hint: str = "",
-        outfit_id: str = "",
-        scene_id: str = "",
-        use_person_reference: bool | None = None,
-        use_outfit_reference: bool | None = None,
-        use_scene_reference: bool | None = None,
-        force_new_outfit: bool = False,
-        force_new_scene: bool = False,
-        size: str = "",
-        model_id: str = "",
-    ) -> ImageTask:
-        if not description.strip():
-            raise ValueError("description 不能为空")
-        # Validate the caller's opt-out against strict-reference mode before
-        # the task is enqueued so the planner gets an actionable error immediately.
-        self._validate_photo_person_config(use_person_reference)
-        # The startup folder scan is intentionally asynchronous.  Defer the
-        # asset-existence check until the worker if it is still in flight;
-        # otherwise a just-uploaded person board could be rejected during the
-        # brief plugin startup window.
-        if self._person_reference_required(use_person_reference) and not self._startup_reference_scan_pending():
-            self._validate_photo_person_requirement(use_person_reference)
+        daily_photos = [photo for photo in sent_photos if photo.sent_at and photo.sent_at >= day_start]
+        history = [self._capture_summary(photo) for photo in daily_photos[:settings.max_daily_photos]]
+        items, images, chat_status = await collect_context(
+            self.ctx, invocation.stream_id, before=requested_at, include_chat=settings.include_planner_context,
+            tool_results=tool_results if settings.include_tool_results else (),
+            photo_message_ids={
+                photo.result_metadata["platform_message_id"] for photo in sent_photos
+                if photo.result_metadata.get("platform_message_id")
+            },
+            photo_hashes={
+                photo.result_metadata["delivery_sha256"] for photo in sent_photos
+                if photo.result_metadata.get("delivery_sha256")
+            },
+        )
+        personality = ""
+        if settings.include_personality:
+            _, personality = await self.load_host_identity()
         payload = {
-            "description": description.strip(),
-            "outfit_hint": outfit_hint.strip(),
-            "scene_hint": scene_hint.strip(),
-            "accessory_hint": accessory_hint.strip(),
-            "outfit_id": outfit_id.strip(),
-            "scene_id": scene_id.strip(),
-            "use_person_reference": use_person_reference,
-            "use_outfit_reference": use_outfit_reference,
-            "use_scene_reference": use_scene_reference,
-            "force_new_outfit": bool(force_new_outfit),
-            "force_new_scene": bool(force_new_scene),
-            "size": size.strip(),
-            "model_id": model_id.strip(),
+            "description": description, "settings": settings.model_dump(), "history": history,
+            "items": items, "images": images, "personality": personality,
         }
-        return self._submit_generation("photo", invocation, payload, description)
+        return self._submit_generation(invocation, payload, day_start=day_start, chat_status=chat_status)
+
+    def _capture_summary(self, photo: ImageTask) -> dict[str, Any]:
+        uses = []
+        attachments = photo.result_metadata.get("image_attachments")
+        if attachments is not None:
+            for pick in attachments:
+                for role in pick["roles"] or ["构图与视角"]:
+                    uses.append({
+                        "role": role, "label": pick["label"], "usage": pick["usage"], "asset_id": pick["asset_id"],
+                    })
+        else:
+            for ref in self.storage.list_task_references(photo.id):
+                asset = self.storage.get_reference_asset(ref.asset_id) if ref.asset_id else None
+                uses.append({
+                    "role": ref.role, "label": asset.name if asset else ref.role,
+                    "usage": ref.selection_metadata.get("usage", ""), "asset_id": ref.asset_id,
+                })
+        return {
+            "task_id": photo.id, "time": photo.sent_at.astimezone().isoformat(timespec="seconds"),
+            "summary": photo.prompt_summary, "uses": uses,
+        }
 
     def submit_reference_job(
         self,
@@ -592,11 +557,13 @@ class PhotoStudioService:
         manual_tags: Mapping[str, Any] | None = None,
         parent_task_id: str | None = None,
         automatic: bool = False,
+        backfill_target: BackfillTarget | None = None,
         personality: str = "",
         nickname: str = "",
         appearance_hint: str = "",
         size: str = "",
     ) -> ImageTask:
+        automatic_backfill = bool(automatic and parent_task_id)
         return self._queue_reference_job(
             invocation,
             payload={
@@ -606,9 +573,10 @@ class PhotoStudioService:
                 "asset_id": asset_id.strip(),
                 "manual_tags": dict(manual_tags or {}),
                 "automatic": bool(automatic),
-                "automatic_backfill": bool(automatic and parent_task_id),
+                "automatic_backfill": automatic_backfill,
+                "backfill_target": backfill_target.model_dump() if backfill_target is not None else None,
                 "origin": "automatic" if automatic else "qq",
-                "delivery": "qq",
+                "delivery": "none" if automatic_backfill else "qq",
                 "personality": personality.strip(),
                 "nickname": nickname.strip(),
                 "appearance_hint": appearance_hint.strip(),
@@ -728,7 +696,12 @@ class PhotoStudioService:
                 self.payloads.put_upload(task.id, image)
                 payload["has_upload"] = True
             self.payloads.put(task.id, payload)
-            queued = self.tasks.submit(task)
+            with self.storage.transaction():
+                queued = self.tasks.submit(task)
+                with record_task(self.storage, task.id, self.config.openai.api_key), task_step(
+                    "接收图库任务", 操作=operation, 类别=payload["category"], 来源任务=parent_task_id,
+                ):
+                    pass
             self.log.info(
                 "参考图任务已入队",
                 task_id=queued.id,
@@ -747,38 +720,23 @@ class PhotoStudioService:
             raise
 
     def ensure_reference_idle(self, asset_id: str) -> None:
-        """Reject mutations while a queued or selecting job can still use an asset.
-
-        Final role records narrow the guard to actual references. Before they
-        exist, a running selector may already hold continuity/candidate objects
-        across an await; its enabled categories must therefore remain intact.
-        """
-
+        """保护正在执行的引用和管理作业。"""
         asset = self.gallery.require(asset_id)
         offset = 0
         while True:
             tasks = self.storage.list_tasks(
                 statuses=(TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.GENERATED),
-                limit=10_000,
-                offset=offset,
+                limit=10_000, offset=offset,
             )
             for task in tasks:
-                if task.request.get("asset_id") == asset_id:
-                    raise ValueError("参考图有未完成的作业，请完成后再修改")
-                references = self.storage.list_task_references(task.id)
-                if any(item.asset_id == asset_id for item in references):
-                    raise ValueError("参考图正在被生图任务使用，请稍后再修改")
-                if task.kind in {"photo", "scene_photo", "image"}:
-                    if {"person", "outfit", "scene"}.issubset({item.role for item in references}):
-                        continue
-                    if task.status == TaskStatus.GENERATED or (
-                        task.result_path is not None and task.result_path.is_file()
+                if task.kind == "photo":
+                    if any(
+                        asset_id in task.request.get(key, ())
+                        for key in ("fixed_reference_ids", *_PENDING_REFERENCE_FIELDS)
                     ):
-                        continue  # Delivery no longer reads gallery files.
-                    if task.kind != "photo" and asset.category != ReferenceCategory.SCENE:
-                        continue
-                    payload = self._reference_guard_payload(task)
-                    self._guard_photo_reference(task, payload, asset)
+                        raise ValueError("参考图正在被生图任务使用。")
+                    if any(item.asset_id == asset_id for item in self.storage.list_task_references(task.id)):
+                        raise ValueError("参考图正在被生图任务使用。")
                 elif task.kind.startswith("reference_"):
                     self._guard_reference_target(task, asset)
             if len(tasks) < 10_000:
@@ -789,32 +747,7 @@ class PhotoStudioService:
         try:
             return self.payloads.get(task.id)
         except PhotoStudioError as exc:
-            # Missing/corrupt legacy payloads do not prove an asset is unused.
-            # Only expected payload-validation errors are translated; storage
-            # and programming errors remain visible to the caller.
-            raise ValueError("参考图可能被生图任务使用，载荷无法确认，请先处理未完成的作业") from exc
-
-    def _guard_photo_reference(self, task: ImageTask, payload: Mapping[str, Any], asset: ReferenceAsset) -> None:
-        category = asset.category.value
-        if category != "scene" and task.kind != "photo":
-            return
-        requested = payload.get(f"use_{category}_reference")
-        if requested is not None and not isinstance(requested, bool):
-            raise ValueError("参考图可能被生图任务使用，载荷无效，请先处理未完成的作业")
-        enabled = _optional_bool(requested, getattr(self.config.references, f"{category}_reference_enabled"))
-        if not enabled:
-            return
-        if task.status == TaskStatus.RUNNING:
-            raise ValueError("参考图正在被生图任务使用，选库尚未完成，请稍后再修改")
-        if category == "person":
-            current = self.gallery.get_person()
-            explicit = current.id if current is not None else ""
-        else:
-            explicit = payload.get(f"{category}_id") or ""
-            if not isinstance(explicit, str):
-                raise ValueError("参考图可能被生图任务使用，载荷无效，请先处理未完成的作业")
-        if explicit.strip() == asset.id:
-            raise ValueError("参考图正在被生图任务使用，请稍后再修改")
+            raise ValueError("请先处理该分类未完成的作业。") from exc
 
     def _guard_reference_target(self, task: ImageTask, asset: ReferenceAsset) -> None:
         operation = str(task.request.get("operation") or task.kind.removeprefix("reference_"))
@@ -855,11 +788,12 @@ class PhotoStudioService:
         *,
         is_admin: bool = False,
     ) -> ImageTask | None:
-        task = (
-            self.storage.get_task(task_id.strip())
-            if task_id.strip()
-            else self.storage.latest_task(invocation.scope_key)
-        )
+        if task_id.strip():
+            task = self.storage.get_task(task_id.strip())
+        elif is_admin:
+            task = self.storage.latest_task(invocation.scope_key)
+        else:
+            task = self.storage.latest_photo(invocation.scope_key)
         if task is not None and task.scope_key != invocation.scope_key and not is_admin:
             raise TaskAccessError("不能查看其他聊天的任务")
         return task
@@ -894,7 +828,8 @@ class PhotoStudioService:
                 for item in references
             ],
         }
-        result["content"] = f"任务 {task.id} 当前状态：{task.status.value}"
+        if message := self.config.prompts.status_messages.get(task.status.value):
+            result["content"] = message
         if include_image:
             if not self.config.output.include_image_in_status:
                 raise TaskAccessError("配置已禁止状态工具返回图片")
@@ -915,8 +850,10 @@ class PhotoStudioService:
         task = self.storage.get_task(task_id)
         if task is None:
             raise RecordNotFoundError(f"task not found: {task_id}")
-        if task.status not in {TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.SENT}:
-            raise StorageError("只有失败、取消或通知未完成的任务可以重试")
+        if task.status not in {TaskStatus.FAILED, TaskStatus.CANCELLED}:
+            raise StorageError("请选择失败或已取消的任务")
+        if task.result_metadata.get("delivery_state") == "awaiting_receipt":
+            raise StorageError("投递回执待确认，请在聊天中查看成片")
         if task.kind.startswith("reference_"):
             if task.status == TaskStatus.SENT or task.result_metadata.get("completed"):
                 raise StorageError("参考图任务已经完成，不能作为通知任务重试")
@@ -924,23 +861,24 @@ class PhotoStudioService:
             if payload.get("has_upload") and not (self.payloads.upload_root / f"{task.id}.bin").is_file():
                 raise StorageError("任务上传图片已清理，无法重试")
             task.result_metadata.pop("notification_retry", None)
-        elif task.status == TaskStatus.SENT:
-            if task.planner_notified_at is not None:
-                raise StorageError("任务已经完成且 Planner 已收到通知")
-            task.result_metadata["notification_retry"] = True
-        elif task.result_path is None and not (self.payloads.root / f"{task.id}.json").is_file():
-            raise StorageError("任务载荷已清理，无法重新发起生成")
+        elif task.result_path is None or not task.result_path.is_file():
+            if task.kind in {"image", "scene_photo"}:
+                raise StorageError("请在聊天中重新发起拍摄，获取当前拍摄资料。")
+            if not (self.payloads.root / f"{task.id}.json").is_file():
+                raise StorageError("请重新发起拍摄，原任务的策划资料已清理。")
         task.status = TaskStatus.QUEUED
         task.error_message = None
         task.paid_request_started = False
-        self.storage.update_task(task)
+        with self.storage.transaction():
+            self.storage.update_task(task)
+            with record_task(self.storage, task.id, self.config.openai.api_key), task_step("重新入队"):
+                pass
         self.tasks.wake()
         self.log.info(
             "任务已重新入队",
             task_id=task.id,
             kind=task.kind,
             stream_id=task.stream_id,
-            notification_retry=bool(task.result_metadata.get("notification_retry")),
         )
         return task
 
@@ -954,6 +892,8 @@ class PhotoStudioService:
         task.error_message = "cancelled by administrator"
         with self.storage.transaction():
             self.storage.update_task(task)
+            with record_task(self.storage, task.id, self.config.openai.api_key), task_step("取消任务"):
+                pass
             if task.kind.startswith("reference_"):
                 self._complete_reference_receipts(task)
         self.payloads.delete(task.id)
@@ -1003,15 +943,29 @@ class PhotoStudioService:
 
     def _submit_generation(
         self,
-        kind: str,
         invocation: InvocationContext,
         payload: Mapping[str, Any],
-        prompt_text: str,
+        *,
+        day_start: datetime,
+        chat_status: str,
     ) -> ImageTask:
-        task = self._new_task(kind=kind, invocation=invocation, prompt_text=prompt_text)
+        task = self._new_task(
+            kind="photo", invocation=invocation, prompt_text=payload["description"],
+            request={"origin": "qq"},
+        )
         try:
             self.payloads.put(task.id, payload)
-            queued = self.tasks.submit(task)
+            with self.storage.transaction():
+                queued = self.tasks.submit(task)
+                with record_task(self.storage, task.id, self.config.openai.api_key), task_step(
+                    "接收拍摄意图", 拍摄意图=payload["description"],
+                    拍摄日起点=day_start.astimezone().isoformat(timespec="minutes"),
+                    当天成片数=len(payload["history"]), 聊天消息接口=chat_status,
+                    聊天消息数=sum(item["source"] == "chat" for item in payload["items"]),
+                    工具结果数=sum(item["source"] == "tool" for item in payload["items"]),
+                    上下文图片数=len(payload["images"]), 人格设定=bool(payload["personality"]),
+                ):
+                    pass
             self.log.info(
                 "生图任务已入队",
                 task_id=queued.id,
@@ -1063,7 +1017,13 @@ class PhotoStudioService:
             stream_id=task.stream_id,
             status=task.status.value,
         )
+        with record_task(self.storage, task.id, self.config.openai.api_key):
+            await self._run_recorded_task(task)
+
+    async def _run_recorded_task(self, task: ImageTask) -> None:
         try:
+            with task_step("开始处理", 任务类型=task.kind, 复用已有成片=bool(task.result_path)):
+                pass
             if task.kind.startswith("reference_"):
                 if task.status == TaskStatus.SENT or task.result_metadata.get("completed"):
                     task.result_metadata.pop("notification_retry", None)
@@ -1076,30 +1036,18 @@ class PhotoStudioService:
                         self._complete_reference_receipts(task)
                     self._cleanup_reference_payload(task.id)
                     return
-                # Legacy retries could erroneously flag a reference job as a
-                # Planner notification. Reference jobs never use that route.
-                if task.result_metadata.pop("notification_retry", None) is not None:
-                    self.storage.update_task(task)
             if task.kind == "notification_retry" or task.result_metadata.get("notification_retry"):
-                try:
-                    await self._notify_success(task)
-                    self.storage.set_task_status(task.id, TaskStatus.SENT)
-                except Exception as exc:
-                    self._merge_task_metadata(task.id, notification_error=_safe_error(exc))
-                    self.storage.set_task_status(task.id, TaskStatus.SENT)
-                latest = self.storage.get_task(task.id)
-                if latest is not None:
-                    latest.result_metadata.pop("notification_retry", None)
-                    self.storage.update_task(latest)
+                with task_step("归档旧版投递通知"):
+                    task.result_metadata.pop("notification_retry", None)
+                    self.storage.set_task_status(task.id, TaskStatus.SENT, result_metadata=task.result_metadata)
                 return
             if task.kind in {"image", "scene_photo", "photo"}:
-                if task.result_path and task.result_path.is_file():
-                    await self._deliver(task)
-                elif task.kind in {"image", "scene_photo"}:
-                    # Legacy "image" queue rows are treated as scene photos.
-                    await self._generate_scene_photo(task)
-                else:
+                if not (task.result_metadata.get("image_sent") or (task.result_path and task.result_path.is_file())):
                     await self._generate_photo(task)
+                latest = self.storage.get_task(task.id)
+                if latest is not None:
+                    await self._deliver(latest)
+                    await self._backfill_after_delivery(latest.id)
                 return
             if task.kind.startswith("reference_"):
                 await self._process_reference_task(task)
@@ -1113,6 +1061,10 @@ class PhotoStudioService:
                     latest = self.storage.set_task_status(task.id, TaskStatus.FAILED, error_message=error)
                     if task.kind.startswith("reference_"):
                         self._complete_reference_receipts(latest)
+                    with task_step("记录任务结果", 任务状态="失败") as step:
+                        step["错误类别"] = _diagnostic_error(exc)
+                        if isinstance(exc, (PhotoStudioError, ProviderError)):
+                            step["详情"] = error
                 self.log.error(
                     "任务处理失败",
                     task_id=task.id,
@@ -1120,260 +1072,183 @@ class PhotoStudioService:
                     stream_id=task.stream_id,
                     error_kind=_diagnostic_error(exc),
                 )
-                if task.kind in {"image", "scene_photo", "photo", "notification_retry"}:
-                    await self._notify_failure(task.id, error)
-
-    async def _generate_scene_photo(self, task: ImageTask) -> None:
-        """Generate a phone-like photo without person or outfit references."""
-
-        payload = self.payloads.get(task.id)
-        await self.wait_for_startup_reference_scan()
-        use_scene = _optional_bool(payload.get("use_scene_reference"), self.config.references.scene_reference_enabled)
-        description = str(payload.get("description") or payload.get("prompt") or "")
-        scene_hint = str(payload.get("scene_hint") or "")
-        selection = await self.selector.select(
-            scope_key=task.scope_key,
-            description=description,
-            outfit_hint="",
-            outfit_style=self.config.references.outfit_style,
-            scene_hint=scene_hint,
-            scene_style=self.config.references.scene_style,
-            explicit_outfit_id="",
-            explicit_scene_id=str(payload.get("scene_id") or ""),
-            force_new_outfit=True,
-            force_new_scene=bool(payload.get("force_new_scene", False)),
-            allow_outfit=False,
-            allow_scene=use_scene,
-        )
-        self._record_scene_photo_references(task.id, selection)
-        references: list[bytes] = []
-        if selection.scene is not None:
-            references.append(selection.scene.reference_path.read_bytes())
-        scene_prompt = self._scene_prompt(selection.scene, scene_hint)
-        user_prompt = self.prompts.render(
-            "scene_photo_user",
-            description=description,
-            scene_prompt=scene_prompt,
-            negative_prompt=self.config.prompts.negative_prompt,
-        )
-        prompt = f"{self.config.prompts.scene_photo_system.strip()}\n\n{user_prompt}".strip()
-        self.log.info(
-            "开始请求场景生图服务",
-            task_id=task.id,
-            stream_id=task.stream_id,
-            mode=self.config.openai.generation_mode,
-            model=str(payload.get("model_id") or self.config.openai.generation_model),
-            reference_count=len(references),
-        )
-        self.storage.mark_task_request_started(task.id)
-        generated = await self._provider_instance().generate(
-            prompt,
-            images=references or None,
-            model=str(payload.get("model_id") or "") or None,
-            size=str(payload.get("size") or self.config.openai.generation_size or "") or None,
-            negative_prompt=self.config.prompts.negative_prompt or None,
-            quality=self.config.openai.generation_quality or None,
-            output_format=self.config.openai.generation_output_format or None,
-            moderation=self.config.openai.generation_moderation or None,
-            extra=self.config.openai.generation_extra_params or None,
-            mode=self.config.openai.generation_mode,
-        )
-        if self._task_cancelled(task.id):
-            self.payloads.delete(task.id)
-            return
-        metadata = {
-            "generation": "scene_photo",
-            "person_id": None,
-            "outfit_id": None,
-            "scene_id": selection.scene.id if selection.scene else None,
-            "selection_reasons": selection.reasons,
-            "scene_signature": selection.scene_signature,
-            "scene_eligible": selection.scene_eligible,
-        }
-        result_path = self._save_result(task.id, generated)
-        self.storage.set_task_status(
-            task.id,
-            TaskStatus.GENERATED,
-            result_path=result_path,
-            result_metadata={**metadata, "media_type": generated.media_type},
-        )
-        self.log.info(
-            "场景图片生成完成",
-            task_id=task.id,
-            stream_id=task.stream_id,
-            media_type=generated.media_type,
-            result_bytes=len(generated.data),
-            scene_reference_id=selection.scene.id if selection.scene else None,
-        )
-        if selection.scene is not None:
-            self.gallery.record_usage([selection.scene.id])
-        if selection.scene_signature:
-            self.continuity.record_photo(
-                task.scope_key,
-                selection.scene_signature,
-                outfit_id=None,
-                scene_id=selection.scene.id if selection.scene else None,
-                metadata={"task_id": task.id, "generation": "scene_photo"},
-            )
-        self.payloads.delete(task.id)
-        # Scene-only photos never backfill outfit/person references.
-        await self._deliver(self.storage.get_task(task.id) or task)
+                if task.kind in {"image", "scene_photo", "photo"}:
+                    await self._notify_planner(latest)
 
     async def _generate_photo(self, task: ImageTask) -> None:
-        payload = self.payloads.get(task.id)
-        # Re-check after a task has waited in the queue.  An administrator may
-        # disable or replace the singleton while an earlier task is queued.
-        await self.wait_for_startup_reference_scan()
-        use_person = self._person_reference_requested(payload.get("use_person_reference"))
-        person = self._resolve_photo_person_reference(payload.get("use_person_reference")) if use_person else None
-        use_outfit = _optional_bool(
-            payload.get("use_outfit_reference"), self.config.references.outfit_reference_enabled
-        )
-        use_scene = _optional_bool(payload.get("use_scene_reference"), self.config.references.scene_reference_enabled)
-        selection = await self.selector.select(
-            scope_key=task.scope_key,
-            description=str(payload.get("description") or ""),
-            outfit_hint=str(payload.get("outfit_hint") or ""),
-            outfit_style=self.config.references.outfit_style,
-            scene_hint=str(payload.get("scene_hint") or ""),
-            scene_style=self.config.references.scene_style,
-            explicit_outfit_id=str(payload.get("outfit_id") or ""),
-            explicit_scene_id=str(payload.get("scene_id") or ""),
-            force_new_outfit=bool(payload.get("force_new_outfit", False)),
-            force_new_scene=bool(payload.get("force_new_scene", False)),
-            allow_outfit=use_outfit,
-            allow_scene=use_scene,
-        )
-        self._record_photo_references(task.id, person, selection, use_person)
-        # Provider role order is fixed as [person?, outfit?, scene?].  Person
-        # stays first whenever present so identity-preserving models keep a
-        # stable multi-image contract.
-        references: list[bytes] = []
-        if person is not None:
-            references.append(person.reference_path.read_bytes())
-        if selection.outfit is not None:
-            references.append(selection.outfit.reference_path.read_bytes())
-        if selection.scene is not None:
-            references.append(selection.scene.reference_path.read_bytes())
-        nickname, personality = await self.load_host_identity() if person is None else ("", "")
-        person_prompt = self._person_prompt(person, nickname=nickname, personality=personality)
-        outfit_prompt = self._outfit_prompt(
-            selection.outfit,
-            str(payload.get("outfit_hint") or ""),
-            str(payload.get("accessory_hint") or ""),
-        )
-        scene_prompt = self._scene_prompt(selection.scene, str(payload.get("scene_hint") or ""))
-        user_prompt = self.prompts.render(
-            "photo_user",
-            description=str(payload.get("description") or ""),
-            person_prompt=person_prompt,
-            outfit_prompt=outfit_prompt,
-            scene_prompt=scene_prompt,
-            negative_prompt=self.config.prompts.negative_prompt,
-        )
-        prompt = f"{self.config.prompts.photo_system.strip()}\n\n{user_prompt}".strip()
-        self.log.info(
-            "开始请求写真生图服务",
-            task_id=task.id,
-            stream_id=task.stream_id,
-            mode=self.config.openai.generation_mode,
-            model=str(payload.get("model_id") or self.config.openai.generation_model),
-            reference_count=len(references),
-            person_reference=person.id if person else None,
-            outfit_reference=selection.outfit.id if selection.outfit else None,
-            scene_reference=selection.scene.id if selection.scene else None,
-        )
+        with task_step("读取拍摄资料") as step:
+            payload = self.payloads.get(task.id)
+            settings = StudioSection.model_validate(payload["settings"])
+            inputs = PhotoReferenceInputs.from_payload(payload)
+            plan = payload.get("plan")
+            history = payload.get("history", [])
+            images = payload.get("images", {})
+            provider = self._provider_instance()
+            await self.wait_for_startup_reference_scan()
+            step.update({"拍摄设置": settings.model_dump(), "已有策划": plan is not None})
+        if plan is None:
+            include = {
+                "chat": settings.include_planner_context and self.config.studio.include_planner_context,
+                "tool": settings.include_tool_results and self.config.studio.include_tool_results,
+            }
+            items = [item for item in payload.get("items", []) if include[item["source"]]]
+            if "items" not in payload and include["chat"] and task.stream_id:
+                items, images, _ = await collect_context(
+                    self.ctx, task.stream_id, before=task.created_at, include_chat=True, tool_results=(),
+                    photo_message_ids=set(), photo_hashes=set(),
+                )
+            candidates = await self.selector.candidates(
+                description=payload["description"], inputs=inputs,
+                limit=settings.candidates_per_category, style=settings.style,
+            )
+            current = self.storage.get_task(task.id)
+            if current is None or current.status == TaskStatus.CANCELLED:
+                return
+            current.request["candidate_reference_ids"] = [asset.id for asset in candidates]
+            self.storage.update_task(current)
+            history_paths = {}
+            for capture in history:
+                photo = self.storage.get_task(capture["task_id"])
+                if photo and photo.stream_id == task.stream_id and photo.result_path:
+                    history_paths[photo.id] = photo.result_path
+            person_allowed = settings.include_personality and self.config.studio.include_personality
+            plan, originals = await self.selector.plan(
+                description=payload["description"], items=items, context_images=images,
+                history=history, history_paths=history_paths,
+                personality=payload.get("personality", "") if person_allowed else "",
+                candidates=candidates, inputs=inputs, style=settings.style, image_work=self.run_image_work,
+            )
+            if self._task_cancelled(task.id):
+                return
+            for key in ("items", "context_items", "images", "personality"):
+                payload.pop(key, None)
+            payload.update(plan=plan, selected_originals=originals)
+            self.payloads.put(task.id, payload)
+        elif "attachments" not in plan:
+            plan = self._queued_photo_plan(task, plan, inputs)
+
+        if self._task_cancelled(task.id):
+            return
+        picks = plan["attachments"]
+        paths = {}
+        for pick in picks:
+            if pick["source"] == "gallery":
+                asset = self.gallery.require(pick["asset_id"])
+                if asset.category not in pick["roles"] or not asset.is_selectable or asset.sha256 != pick["sha256"]:
+                    raise PhotoStudioError(f"参考图 {asset.id} 已变更，请重新发起拍摄。")
+                paths[pick["marker"]] = asset.reference_path
+            elif pick["source"] == "queued_source":
+                source = self.storage.get_task(pick["photo_id"])
+                if source is None or source.stream_id != task.stream_id or source.result_path is None:
+                    raise PhotoStudioError("任务记录中的来源成片已过期。")
+                paths[pick["marker"]] = source.result_path
+        with task_step("读取生图参考图") as step:
+            reference_images, numbers = await self.run_image_work(
+                self._read_photo_attachments, picks, paths, payload.get("selected_originals", {}),
+            )
+            attachment_log = [
+                {key: pick[key] for key in ("source", "label", "roles", "usage", "asset_id", "photo_id")}
+                | {"number": numbers[pick["marker"]]} for pick in picks
+            ]
+            step["用图"] = attachment_log
+            step["图片字节数"] = [len(image) for image in reference_images]
+        try:
+            prompt = render_photo_prompt(plan["prompt_template"], numbers) if "prompt_template" in plan else plan["prompt"]
+        except PromptTemplateError as exc:
+            raise PhotoStudioError(str(exc)) from exc
+        references = {
+            role: {"id": pick["asset_id"], "usage": pick["usage"], "source": pick["source"]}
+            for pick in attachment_log for role in pick["roles"]
+        }
+        metadata = {
+            "generation": "photo", "references": references, "image_attachments": attachment_log,
+            "planning_completed": True, "backfill_allowed": plan["backfill_allowed"],
+        }
+        with self.storage.transaction():
+            for role, choice in references.items():
+                self.storage.record_task_reference(TaskReference(
+                    task_id=task.id, role=role, asset_id=choice["id"] or None,
+                    selection_source=choice["source"], selection_metadata={"usage": choice["usage"]},
+                ))
+            current = self._merge_task_metadata(task.id, **metadata)
+            for field in _PENDING_REFERENCE_FIELDS:
+                current.request.pop(field, None)
+            self.storage.update_task(current)
+        if self._task_cancelled(task.id):
+            return
         self.storage.mark_task_request_started(task.id)
-        generated = await self._provider_instance().generate(
-            prompt,
-            images=references or None,
-            model=str(payload.get("model_id") or "") or None,
-            size=str(payload.get("size") or self.config.openai.generation_size or "") or None,
-            negative_prompt=self.config.prompts.negative_prompt or None,
-            quality=self.config.openai.generation_quality or None,
-            output_format=self.config.openai.generation_output_format or None,
-            moderation=self.config.openai.generation_moderation or None,
-            extra=self.config.openai.generation_extra_params or None,
-            mode=self.config.openai.generation_mode,
-        )
+        with task_step("生成照片", 模型=self.config.openai.generation_model, 提示词=prompt) as step:
+            generated = await provider.generate(
+                prompt, images=reference_images or None,
+                model=self.config.openai.generation_model or None,
+                size=payload.get("size") or self.config.openai.generation_size or None,
+                negative_prompt=self.config.prompts.negative_prompt or None,
+                quality=self.config.openai.generation_quality or None,
+                output_format=self.config.openai.generation_output_format or None,
+                moderation=self.config.openai.generation_moderation or None,
+                extra=self.config.openai.generation_extra_params or None,
+                mode=self.config.openai.generation_mode,
+            )
+            step.update({"格式": generated.media_type, "字节数": len(generated.data)})
         if self._task_cancelled(task.id):
             self.payloads.delete(task.id)
             return
-        metadata = {
-            "generation": "photo",
-            "person_id": person.id if person else None,
-            "outfit_id": selection.outfit.id if selection.outfit else None,
-            "scene_id": selection.scene.id if selection.scene else None,
-            "selection_reasons": selection.reasons,
-            "scene_signature": selection.scene_signature,
-            "scene_eligible": selection.scene_eligible,
-            "person_reference_used": person is not None,
-            "person_fallback": "maibot_personality" if person is None else None,
-        }
-        result_path = self._save_result(task.id, generated)
-        self.storage.set_task_status(
-            task.id,
-            TaskStatus.GENERATED,
-            result_path=result_path,
-            result_metadata={**metadata, "media_type": generated.media_type},
-        )
-        self.log.info(
-            "写真图片生成完成",
-            task_id=task.id,
-            stream_id=task.stream_id,
-            media_type=generated.media_type,
-            result_bytes=len(generated.data),
-            scene_eligible=selection.scene_eligible,
-        )
-        used = [asset.id for asset in (person, selection.outfit, selection.scene) if asset is not None]
-        self.gallery.record_usage(used)
-        self.continuity.record_photo(
-            task.scope_key,
-            selection.scene_signature,
-            outfit_id=selection.outfit.id if selection.outfit else None,
-            scene_id=selection.scene.id if selection.scene else None,
-            metadata={"task_id": task.id},
-        )
-        self.payloads.delete(task.id)
-        await self._deliver(self.storage.get_task(task.id) or task)
-        # Backfilling is optional maintenance.  Do it only after the result is
-        # confirmed delivered so a slow or failed auxiliary model never blocks
-        # the user's paid photo, nor extracts an undelivered image into the gallery.
-        await self._schedule_backfill_tasks(
-            task,
-            selection,
-            result_path,
-            use_outfit,
-            use_scene,
-        )
+        with task_step("保存成片"):
+            result_path = self._save_result(task.id, generated)
+            self.storage.set_task_status(
+                task.id, TaskStatus.GENERATED, result_path=result_path,
+                result_metadata={**metadata, "media_type": generated.media_type},
+            )
+            self.gallery.record_usage({pick["asset_id"] for pick in picks if pick["asset_id"]})
+            self.payloads.delete(task.id)
 
-    async def _persist_and_deliver(
-        self,
-        task: ImageTask,
-        generated: GeneratedImage,
-        metadata: Mapping[str, Any],
-    ) -> None:
-        result_path = self._save_result(task.id, generated)
-        self.storage.set_task_status(
-            task.id,
-            TaskStatus.GENERATED,
-            result_path=result_path,
-            result_metadata={**dict(metadata), "media_type": generated.media_type},
-        )
-        self.log.info(
-            "图片生成完成，等待投递",
-            task_id=task.id,
-            stream_id=task.stream_id,
-            media_type=generated.media_type,
-            result_bytes=len(generated.data),
-        )
-        self.payloads.delete(task.id)
-        await self._deliver(self.storage.get_task(task.id) or task)
+    def _queued_photo_plan(
+        self, task: ImageTask, plan: dict[str, Any], inputs: PhotoReferenceInputs,
+    ) -> dict[str, Any]:
+        """按已入队计划保存的类别标记恢复附件顺序。"""
+        references = plan["references"]
+        picks = []
+        for role in ReferenceCategory:
+            if choice := references.get(role):
+                asset = self.gallery.require(choice["id"])
+                picks.append({
+                    "marker": role.value, "source": "gallery", "label": asset.name, "roles": [role.value],
+                    "usage": choice["usage"], "sha256": choice["sha256"], "asset_id": asset.id, "photo_id": "",
+                })
+        if usage := plan.get("source_use"):
+            picks.append({
+                "marker": "source", "source": "queued_source", "label": "来源成片", "roles": [],
+                "usage": usage, "sha256": "", "asset_id": "", "photo_id": task.parent_task_id or "",
+            })
+        return dict(plan, attachments=picks, backfill_allowed=plan.get("backfill_allowed", [
+            role for role in BACKFILL_CATEGORIES if role not in inputs.omitted and role not in references
+        ]))
+
+    @staticmethod
+    def _read_photo_attachments(
+        picks: list[dict[str, Any]], paths: Mapping[str, Path], originals: Mapping[str, str],
+    ) -> tuple[list[bytes], dict[str, int]]:
+        images = []
+        numbers = {}
+        digests: dict[str, int] = {}
+        for pick in picks:
+            marker = pick["marker"]
+            expected = pick["sha256"]
+            if path := paths.get(marker):
+                data = path.read_bytes()
+            else:
+                data = base64.b64decode(originals[expected], validate=True)
+            digest = hashlib.sha256(data).hexdigest()
+            if expected and digest != expected:
+                raise PhotoStudioError(f"参考图 {marker} 已变更，请重新发起拍摄。")
+            if digest not in digests:
+                images.append(data)
+                digests[digest] = len(images)
+            numbers[marker] = digests[digest]
+        return images, numbers
 
     @staticmethod
     def _delivery_allowed(task: ImageTask) -> bool:
-        """Fail closed for non-chat jobs, including recovery and stale retries."""
-
         return bool(task.stream_id) and not (
             task.request.get("delivery") == "none"
             or task.request.get("origin") in {"webui", "startup"}
@@ -1381,137 +1256,105 @@ class PhotoStudioService:
         )
 
     async def _deliver(self, task: ImageTask) -> None:
-        if not self._delivery_allowed(self.storage.get_task(task.id) or task):
-            return
-        if task.result_path is None or not task.result_path.is_file():
-            raise PhotoStudioError("生成结果文件不存在")
         latest = self.storage.get_task(task.id)
-        if latest is not None and latest.status == TaskStatus.CANCELLED:
-            self.log.info("取消后的图片不再投递", task_id=task.id, stream_id=task.stream_id)
+        if latest is None or latest.status == TaskStatus.CANCELLED or not self._delivery_allowed(latest):
             return
-        if latest is not None and not self._delivery_allowed(latest):
+        if latest.result_metadata.get("image_sent"):
+            await self._notify_planner(self.storage.set_task_status(task.id, TaskStatus.SENT))
             return
-        if latest is not None and latest.result_metadata.get("image_sent"):
-            if latest.status != TaskStatus.SENT:
-                latest = self.storage.set_task_status(task.id, TaskStatus.SENT)
-            try:
-                await self._notify_success(latest)
-            except Exception as exc:
-                self._merge_task_metadata(task.id, notification_error=_safe_error(exc))
-                self.log.warning(
-                    "已投递图片的 Planner 通知失败",
-                    task_id=task.id,
-                    error_kind=_diagnostic_error(exc),
-                )
-            return
-        image = await self.run_image_work(self.prepare_task_image, task)
+        with task_step("准备发送图片") as step:
+            if latest.result_metadata.get("delivery_state") == "awaiting_receipt":
+                raise PhotoStudioError("投递回执待确认，请在聊天中查看成片")
+            if latest.result_path is None or not latest.result_path.is_file():
+                raise PhotoStudioError("成片文件已过期")
+            image = await self.run_image_work(self.prepare_task_image, latest)
+            step.update({"格式": image.media_type, "字节数": len(image.data)})
         if self._task_cancelled(task.id):
             return
         image_base64 = base64.b64encode(image.data).decode("ascii")
-        response = await self.ctx.send.image(image_base64, task.stream_id or "", return_details=True)
-        sent = bool(response.get("sent")) if isinstance(response, Mapping) else bool(response)
-        message_id = str(response.get("message_id") or "") if isinstance(response, Mapping) else ""
-        if not sent:
-            self._merge_task_metadata(task.id, image_sent=False, delivery_failed=True)
-            self.log.warning("图片投递失败", task_id=task.id, stream_id=task.stream_id)
-            raise PhotoStudioError("图片投递失败")
-        self._merge_task_metadata(
-            task.id,
-            image_sent=True,
-            delivery_failed=False,
-            platform_message_id=message_id or None,
-        )
-        self.storage.set_task_status(task.id, TaskStatus.SENT)
-        self.log.info(
-            "图片投递成功",
-            task_id=task.id,
-            stream_id=task.stream_id,
-            platform_message_id=message_id or None,
-        )
-        try:
-            await self._notify_success(self.storage.get_task(task.id) or task)
-        except Exception as exc:
-            self._merge_task_metadata(task.id, notification_error=_safe_error(exc))
-            self.log.warning(
-                "图片已投递但 Planner 通知失败",
-                task_id=task.id,
-                error_kind=_diagnostic_error(exc),
+        with task_step("发送聊天照片") as step:
+            self._merge_task_metadata(task.id, delivery_state="awaiting_receipt")
+            receipt = await self.ctx.send.image(
+                image_base64, latest.stream_id, return_details=True, sync_to_maisaka_history=True,
             )
+            sent = bool(receipt.get("sent")) if isinstance(receipt, Mapping) else bool(receipt)
+            if not sent:
+                self._merge_task_metadata(task.id, delivery_state="failed", image_sent=False, delivery_failed=True)
+                raise PhotoStudioError("聊天照片发送失败")
+            message_id = str(receipt.get("message_id") or "") if isinstance(receipt, Mapping) else ""
+            with self.storage.transaction():
+                latest = self._merge_task_metadata(
+                    task.id, delivery_state="sent", image_sent=True, delivery_failed=False,
+                    platform_message_id=message_id or None, delivery_sha256=hashlib.sha256(image.data).hexdigest(),
+                )
+                if latest.status != TaskStatus.CANCELLED:
+                    latest = self.storage.set_task_status(task.id, TaskStatus.SENT)
+            step["投递回执"] = "已发送"
+        self.log.info("聊天照片已发送", task_id=task.id, stream_id=latest.stream_id)
+        await self._notify_planner(latest)
 
-    async def _notify_success(self, task: ImageTask) -> None:
-        latest = self.storage.get_task(task.id) or task
+    async def _notify_planner(self, task: ImageTask) -> None:
         if (
-            not self._delivery_allowed(latest)
-            or latest.kind.startswith("reference_")
-            or latest.planner_notified_at is not None
-            or not self.config.output.notify_planner
+            not self.config.output.notify_planner or not self._delivery_allowed(task)
+            or task.kind not in {"photo", "image", "scene_photo"}
+            or task.status not in {TaskStatus.SENT, TaskStatus.FAILED}
         ):
             return
-        references = self.storage.list_task_references(task.id)
-        delivered_at = latest.sent_at or utc_now()
-        reference_text = ",".join(f"{item.role}:{item.asset_id or 'text'}" for item in references)
-        visible = (
-            f"麦麦写真任务已发送：task_id={task.id}，类型={task.kind}，"
-            f"参考图={reference_text}，"
-            f"结果摘要={latest.prompt_summary}，投递时间={delivered_at.isoformat()}"
-        )
-        metadata = latest.result_metadata
-        if not metadata.get("planner_context_appended"):
-            append_result = await self.ctx.maisaka.context.append(
-                stream_id=latest.stream_id or "",
-                segments=[{"type": "text", "content": visible}],
-                visible_text=visible,
-                source_kind="plugin:maitu.photo-studio",
-                message_id=f"maitu:{task.id}:sent",
-            )
-            _require_capability_success(append_result, "planner context append")
-            self._merge_task_metadata(task.id, planner_context_appended=True)
-        intent = self.prompts.render("planner_success", task_id=task.id)
-        trigger_result = await self.ctx.maisaka.proactive.trigger(
-            stream_id=latest.stream_id or "",
-            intent=intent,
-            reason="maitu_image_sent",
-            priority=self.config.output.notification_priority,
-            metadata={"plugin_id": "maitu.photo-studio", "task_id": task.id, "kind": task.kind},
-        )
-        _require_capability_success(trigger_result, "planner proactive trigger")
-        self.storage.mark_task_planner_notified(task.id)
-        self.log.info("Planner 已收到成功通知", task_id=task.id, stream_id=latest.stream_id)
-
-    async def _notify_failure(self, task_id: str, error: str) -> None:
-        task = self.storage.get_task(task_id)
-        if task is None or not self._delivery_allowed(task) or not self.config.output.notify_planner:
-            return
         metadata = task.result_metadata
+        sent = task.status == TaskStatus.SENT
+        if sent:
+            if not metadata.get("image_sent") or task.planner_notified_at is not None:
+                return
+            fact = "成片已发送到当前聊天"
+            context_key = "planner_context_appended"
+        else:
+            if metadata.get("delivery_state") == "awaiting_receipt":
+                return
+            if metadata.get("failure_planner_notified_at") or metadata.get("failure_notice_sent"):
+                return
+            fact = "成片未能发送到当前聊天" if task.result_path else "这次拍摄未能生成成片"
+            context_key = "failure_context_appended"
+        outcome = task.status.value
+        visible = f"写真任务 {task.id} 已结束。{fact}。"
         try:
-            visible = f"麦麦写真任务失败：task_id={task.id}，类型={task.kind}，错误={error}"
-            if not metadata.get("failure_context_appended"):
-                append_result = await self.ctx.maisaka.context.append(
+            if not metadata.get(context_key):
+                with task_step("追加 Planner 上下文", 内容=visible):
+                    result = await self.ctx.maisaka.context.append(
+                        stream_id=task.stream_id,
+                        segments=[{"type": "text", "content": visible}],
+                        visible_text=visible,
+                        source_kind="plugin:maitu.photo-studio",
+                        message_id=f"maitu:{task.id}:{outcome}",
+                    )
+                    if not result.get("success"):
+                        raise PhotoStudioError("MaiBot 未接收写真任务上下文")
+                    self._merge_task_metadata(task.id, **{context_key: True})
+            prompt_name = "planner_success" if sent else "planner_failure"
+            reason = f"maitu_image_{outcome}"
+            intent = self.prompts.render(prompt_name, task_id=task.id, error=fact)
+            with task_step("请求 Planner 继续对话", 触发原因=reason, 提示词=intent):
+                result = await self.ctx.maisaka.proactive.trigger(
                     stream_id=task.stream_id,
-                    segments=[{"type": "text", "content": visible}],
-                    visible_text=visible,
-                    source_kind="plugin:maitu.photo-studio",
-                    message_id=f"maitu:{task.id}:failed",
+                    intent=intent,
+                    reason=reason,
+                    priority=self.config.output.notification_priority,
+                    metadata={"plugin_id": "maitu.photo-studio", "task_id": task.id, "kind": task.kind},
                 )
-                _require_capability_success(append_result, "planner failure context append")
-                self._merge_task_metadata(task.id, failure_context_appended=True)
-            intent = self.prompts.render("planner_failure", task_id=task.id, error=error)
-            trigger_result = await self.ctx.maisaka.proactive.trigger(
-                stream_id=task.stream_id,
-                intent=intent,
-                reason="maitu_image_failed",
-                priority=self.config.output.notification_priority,
-                metadata={"plugin_id": "maitu.photo-studio", "task_id": task.id, "kind": task.kind},
-            )
-            _require_capability_success(trigger_result, "planner failure proactive trigger")
-            self.storage.mark_task_planner_notified(task.id)
+                if not result.get("success"):
+                    raise PhotoStudioError("MaiBot 未接收写真任务的对话请求")
+                with self.storage.transaction():
+                    current = self.storage.get_task(task.id)
+                    if current is None:
+                        return
+                    if sent:
+                        current.planner_notified_at = utc_now()
+                    else:
+                        current.result_metadata["failure_planner_notified_at"] = utc_now().isoformat()
+                    current.result_metadata.pop("notification_error", None)
+                    self.storage.update_task(current)
         except Exception as exc:
             self._merge_task_metadata(task.id, notification_error=_safe_error(exc))
-            self.log.warning(
-                "Planner 失败通知未完成",
-                task_id=task.id,
-                error_kind=_diagnostic_error(exc),
-            )
+            self.log.warning("写真任务未能通知 Planner", task_id=task.id, error_kind=_diagnostic_error(exc))
 
     async def _process_reference_task(self, task: ImageTask) -> None:
         async with self._reference_job_lock:
@@ -1523,6 +1366,10 @@ class PhotoStudioService:
         category_text = str(payload.get("category") or "")
         category = ReferenceCategory(category_text) if category_text else None
         self._check_reference_mutation(task, payload)
+        automatic_backfill = bool(payload.get("automatic_backfill"))
+        if automatic_backfill and category not in enabled_backfill_categories(self.config.studio):
+            self._skip_backfill(task, "此类别的自动补库已关闭。")
+            return
         self.log.info(
             "开始处理参考图任务",
             task_id=task.id,
@@ -1585,24 +1432,29 @@ class PhotoStudioService:
             }
             if operation == "extract":
                 extraction_prompt = ""
-                if bool(payload.get("automatic_backfill")):
-                    configured_style = (
-                        self.config.references.outfit_style
-                        if category == ReferenceCategory.OUTFIT
-                        else self.config.references.scene_style
-                    ).strip()
-                    if configured_style:
-                        extraction_prompt = (
-                            self.config.prompts.extract_outfit
-                            if category == ReferenceCategory.OUTFIT
-                            else self.config.prompts.extract_scene
-                        ) + f"\n自动补库目标风格：{configured_style}"
+                verify_extraction = None
+                if automatic_backfill:
+                    target = await self._prepare_backfill(
+                        task, payload, category, source, service, mark_reference_request_started,
+                    )
+                    if target is None:
+                        return
+                    common["name"] = target.name
+                    extraction_prompt = self.backfill.extraction_prompt(
+                        target, service.config.prompts.extraction_for(category),
+                    )
+
+                    async def verify_extraction(source_image: bytes, reference_image: bytes) -> None:
+                        check_mutation()
+                        await self.backfill.verify(category, target, source_image, reference_image)
+
                 asset = await service.extract_reference(
                     category,
                     source,
                     size=str(payload.get("size") or ""),
-                    automatic_backfill=bool(payload.get("automatic_backfill")),
+                    automatic_backfill=automatic_backfill,
                     extraction_prompt=extraction_prompt,
+                    verify_extraction=verify_extraction,
                     **common,
                 )
             else:
@@ -1617,16 +1469,6 @@ class PhotoStudioService:
             )
         else:
             raise ValueError(f"未知参考图任务操作: {operation}")
-        if bool(payload.get("automatic")):
-            try:
-                self._attach_automatic_reference_to_continuity(task, asset)
-            except Exception as exc:  # The asset remains usable even if continuity repair fails.
-                self.log.warning(
-                    "自动补库参考图未写入连续性状态",
-                    task_id=task.id,
-                    asset_id=asset.id,
-                    error_kind=_diagnostic_error(exc),
-                )
         self._cleanup_reference_payload(task.id)
         self.log.info(
             "参考图任务完成",
@@ -1651,6 +1493,59 @@ class PhotoStudioService:
                     task_id=task.id,
                     error_kind=_diagnostic_error(exc),
                 )
+
+    async def _prepare_backfill(
+        self,
+        task: ImageTask,
+        payload: Mapping[str, Any],
+        category: ReferenceCategory,
+        source: bytes,
+        service: ReferenceService,
+        before_request: Callable[[], None],
+    ) -> BackfillTarget | None:
+        try:
+            with task_step("检查自动补库容量", 类别=category) as step:
+                evictions = self.gallery.capacity_evictions(
+                    category, limit=service.config.max_references[category],
+                    policy=service.config.capacity_policy, automatic_backfill=True,
+                )
+                step["可腾出容量的素材"] = [asset.id for asset in evictions]
+        except ReferenceCapacityError:
+            self._skip_backfill(task, "此类别的图库容量已用完。")
+            return None
+
+        if payload.get("backfill_target") is None:
+            before_request()
+            observation = (await self.backfill.inspect(source, [category]))[category]
+            target = observation.target
+            if target is None:
+                self._skip_backfill(task, observation.reason)
+                return None
+        else:
+            target = BackfillTarget.model_validate(payload["backfill_target"])
+
+        comparison = await self.backfill.compare(
+            category, target, source, used_reference_id=str(payload.get("backfill_reference_id", "")),
+            before_request=before_request,
+        )
+        if comparison.outcome == "new":
+            return target
+        if comparison.outcome == "duplicate":
+            with self.storage.transaction():
+                self._record_reference_completion(task.id, self.gallery.require(comparison.reference_id))
+            self._cleanup_reference_payload(task.id)
+        else:
+            self._skip_backfill(task, comparison.reason)
+        return None
+
+    def _skip_backfill(self, task: ImageTask, reason: str) -> None:
+        self.storage.set_task_status(
+            task.id, TaskStatus.SENT,
+            result_metadata={**task.result_metadata, "completed": True, "backfill_skipped": True},
+        )
+        with task_step("跳过自动补库", 原因=reason):
+            pass
+        self._cleanup_reference_payload(task.id)
 
     def _check_reference_mutation(self, task: ImageTask, payload: Mapping[str, Any]) -> None:
         latest = self.storage.get_task(task.id)
@@ -1720,6 +1615,9 @@ class PhotoStudioService:
             },
         )
         self._complete_reference_receipts(task)
+        with task_step("登记图库素材", 素材=asset.id, 类别=asset.category, 图库状态=asset.status,
+                       复用已有素材=task.result_metadata["duplicate"]):
+            pass
 
     def _complete_reference_receipts(self, task: ImageTask) -> None:
         if task.status == TaskStatus.SENT:
@@ -1773,32 +1671,6 @@ class PhotoStudioService:
                 # generation because best-effort queue-file cleanup failed.
                 self.log.warning("参考图任务载荷清理失败", task_id=task_id, error_kind=_diagnostic_error(exc))
 
-    def _attach_automatic_reference_to_continuity(self, task: ImageTask, asset: ReferenceAsset) -> bool:
-        """Associate a completed automatic backfill with its still-current photo."""
-
-        if not task.parent_task_id or asset.category not in (ReferenceCategory.OUTFIT, ReferenceCategory.SCENE):
-            return False
-        parent = self.storage.get_task(task.parent_task_id)
-        if parent is None or parent.kind != "photo" or parent.scope_key != task.scope_key:
-            return False
-        scene_signature = str(parent.result_metadata.get("scene_signature") or "").strip()
-        if not scene_signature:
-            return False
-        if asset.category == ReferenceCategory.SCENE:
-            extracted_signature = str(asset.effective_tags.get("scene_signature") or "").strip()
-            if not extracted_signature or normalize_scene_signature(extracted_signature) != normalize_scene_signature(
-                scene_signature
-            ):
-                return False
-        return self.continuity.attach_backfilled_reference(
-            scope_key=parent.scope_key,
-            parent_task_id=parent.id,
-            scene_signature=scene_signature,
-            category=asset.category,
-            asset_id=asset.id,
-            backfill_task_id=task.id,
-        )
-
     def _reference_service(
         self,
         *,
@@ -1818,9 +1690,11 @@ class PhotoStudioService:
             generate_person_from_personality=self.config.prompts.generate_person_from_personality,
             extract_outfit=self.config.prompts.extract_outfit,
             extract_scene=self.config.prompts.extract_scene,
+            extract_other=self.config.prompts.extract_other,
             tag_person=self.prompts.render("tag_person"),
             tag_outfit=self.prompts.render("tag_outfit"),
             tag_scene=self.prompts.render("tag_scene"),
+            tag_other=self.prompts.render("tag_other"),
         )
         return ReferenceService(
             gallery=self.gallery,
@@ -1839,9 +1713,10 @@ class PhotoStudioService:
                 auto_review_generated_references=self.config.references.auto_review_generated_references,
                 review_min_confidence=self.config.references.review_min_confidence,
                 max_references={
-                    "person": self.config.references.max_person_references,
-                    "outfit": self.config.references.max_outfit_references,
-                    "scene": self.config.references.max_scene_references,
+                    "person": 1,
+                    "outfit": self.config.studio.max_outfit_references,
+                    "scene": self.config.studio.max_scene_references,
+                    "other": self.config.studio.max_other_references,
                 },
                 capacity_policy=self.config.references.capacity_policy,
                 tagging_task_name=self.config.model_tasks.tagging_task_name,
@@ -1879,80 +1754,40 @@ class PhotoStudioService:
             )
         return self._provider
 
-    def _record_photo_references(
-        self,
-        task_id: str,
-        person: ReferenceAsset | None,
-        selection: SelectionResult,
-        use_person: bool,
-    ) -> None:
-        records = [
-            TaskReference(
-                task_id=task_id,
-                role="person",
-                asset_id=person.id if person else None,
-                selection_source="singleton" if person else "maibot_personality",
-                fallback_reason=None if person else ("no_active_person" if use_person else "reference_disabled"),
-            ),
-            TaskReference(
-                task_id=task_id,
-                role="outfit",
-                asset_id=selection.outfit.id if selection.outfit else None,
-                selection_source=selection.reasons.get("outfit", "text_fallback"),
-                fallback_reason=None if selection.outfit else selection.reasons.get("outfit"),
-            ),
-            TaskReference(
-                task_id=task_id,
-                role="scene",
-                asset_id=selection.scene.id if selection.scene else None,
-                selection_source=selection.reasons.get("scene", "text_fallback"),
-                fallback_reason=None if selection.scene else selection.reasons.get("scene"),
-                selection_metadata={"scene_signature": selection.scene_signature},
-            ),
-        ]
-        with self.storage.transaction():
-            for record in records:
-                self.storage.record_task_reference(record)
-
-    def _record_scene_photo_references(self, task_id: str, selection: SelectionResult) -> None:
-        records = [
-            TaskReference(
-                task_id=task_id,
-                role="person",
-                asset_id=None,
-                selection_source="disabled",
-                fallback_reason="scene_photo_no_person",
-            ),
-            TaskReference(
-                task_id=task_id,
-                role="outfit",
-                asset_id=None,
-                selection_source="disabled",
-                fallback_reason="scene_photo_no_outfit",
-            ),
-            TaskReference(
-                task_id=task_id,
-                role="scene",
-                asset_id=selection.scene.id if selection.scene else None,
-                selection_source=selection.reasons.get("scene", "text_fallback"),
-                fallback_reason=None if selection.scene else selection.reasons.get("scene"),
-                selection_metadata={"scene_signature": selection.scene_signature},
-            ),
-        ]
-        with self.storage.transaction():
-            for record in records:
-                self.storage.record_task_reference(record)
-
-    async def _schedule_backfill_tasks(
-        self,
-        parent: ImageTask,
-        selection: SelectionResult,
-        result_path: Path,
-        use_outfit: bool,
-        use_scene: bool,
-    ) -> None:
-        if not self.config.references.auto_extract_missing:
+    async def _backfill_after_delivery(self, task_id: str) -> None:
+        parent = self.storage.get_task(task_id)
+        if parent is None or parent.status != TaskStatus.SENT or parent.result_path is None:
             return
+        metadata = parent.result_metadata
+        if not metadata.get("image_sent") or metadata.get("backfill_started"):
+            return
+        if "backfill_allowed" in metadata:
+            allowed = metadata["backfill_allowed"]
+        elif "backfill_omit" in metadata:
+            allowed = set(BACKFILL_CATEGORIES).difference(metadata["backfill_omit"])
+        else:
+            return
+        selected_categories = metadata["references"].keys()
+        categories = sorted(
+            role for role in enabled_backfill_categories(self.config.studio)
+            if role in allowed and role not in selected_categories
+        )
+        if not categories:
+            return
+
+        try:
+            with task_step("安排自动补库", 类别=categories) as step:
+                self._merge_task_metadata(parent.id, backfill_started=True, backfill_task_ids=[])
+                result = await self.run_image_work(parent.result_path.read_bytes)
+                observations = await self.backfill.inspect(result, categories)
+                task_ids = self._schedule_backfill_tasks(parent, result, observations)
+                step["补库任务"] = task_ids
+        except Exception as exc:
+            self.log.warning("自动补库检查失败", task_id=task_id, error_kind=_diagnostic_error(exc))
+
+    def _schedule_backfill_tasks(
+        self, parent: ImageTask, result: bytes, observations: Mapping[ReferenceCategory, BackfillObservation],
+    ) -> list[str]:
         invocation = InvocationContext(
             stream_id=parent.stream_id or "",
             scope_key=parent.scope_key,
@@ -1961,31 +1796,25 @@ class PhotoStudioService:
             message_id="",
             message={},
         )
-        try:
-            result = result_path.read_bytes()
-        except OSError as exc:
-            self.log.warning(
-                "已投递图片无法读取，跳过自动补库",
-                task_id=parent.id,
-                error_kind=_diagnostic_error(exc),
-            )
-            return
-        jobs: list[tuple[ReferenceCategory, str]] = []
-        if use_outfit and selection.outfit is None:
-            jobs.append((ReferenceCategory.OUTFIT, f"自动补库-服装-{parent.id[:8]}"))
-        if use_scene and selection.scene is None and selection.scene_eligible:
-            jobs.append((ReferenceCategory.SCENE, f"自动补库-场景-{parent.id[:8]}"))
-        for category, name in jobs:
+        task_ids = []
+        for category, observation in observations.items():
+            if observation.target is None:
+                continue
             try:
-                self.submit_reference_job(
-                    invocation,
-                    operation="extract",
-                    category=category,
-                    name=name,
-                    image=result,
-                    parent_task_id=parent.id,
-                    automatic=True,
-                )
+                with task_step("创建补库任务", 类别=category, 目标=observation.target.model_dump()) as step:
+                    queued = self.submit_reference_job(
+                        invocation,
+                        operation="extract",
+                        category=category,
+                        name=observation.target.name,
+                        image=result,
+                        parent_task_id=parent.id,
+                        automatic=True,
+                        backfill_target=observation.target,
+                    )
+                    task_ids.append(queued.id)
+                    step["任务 ID"] = queued.id
+                    self._merge_task_metadata(parent.id, backfill_task_ids=task_ids)
             except Exception as exc:
                 self.log.error(
                     "自动补充参考图任务创建失败",
@@ -1993,6 +1822,7 @@ class PhotoStudioService:
                     category=category.value,
                     error_kind=_diagnostic_error(exc),
                 )
+        return task_ids
 
     def _delivery_path(self, task_id: str) -> Path:
         if not re.fullmatch(r"[0-9a-f]{32}", task_id):
@@ -2050,41 +1880,6 @@ class PhotoStudioService:
         TaskPayloadStore._atomic_write(path, generated.data)
         return path
 
-    def _person_prompt(self, person: ReferenceAsset | None, *, nickname: str = "", personality: str = "") -> str:
-        if person is not None:
-            return self.config.prompts.person_reference_prompt.strip()
-        return self.prompts.render(
-            "person_fallback_prompt",
-            person_prompt=self.config.prompts.person_prompt,
-            nickname=nickname or "未设置昵称",
-            personality=personality or "未读取到人格设定；保持自然一致的成年人物身份。",
-        )
-
-    def _outfit_prompt(self, outfit: ReferenceAsset | None, hint: str, accessory_hint: str = "") -> str:
-        if outfit is not None:
-            base = self.config.prompts.outfit_reference_prompt.strip()
-        else:
-            base = self.config.prompts.clothing_style_prompt
-        extras: list[str] = []
-        configured_style = self.config.references.outfit_style.strip()
-        if configured_style:
-            extras.append(f"配置服装风格要求：{configured_style}")
-        if hint:
-            extras.append(f"用户服装提示：{hint}")
-        if accessory_hint:
-            extras.append(f"手持物或随身物件：{accessory_hint}")
-        return "\n".join([base, *extras]) if extras else base
-
-    def _scene_prompt(self, scene: ReferenceAsset | None, hint: str) -> str:
-        if scene is not None:
-            base = self.config.prompts.scene_reference_prompt.strip()
-        else:
-            base = self.prompts.render("scene_fallback_prompt", scene_hint=hint)
-        configured_style = self.config.references.scene_style.strip()
-        if configured_style:
-            base = "\n".join(part for part in (base, f"配置场景风格要求：{configured_style}") if part)
-        return base or hint
-
     def _merge_task_metadata(self, task_id: str, **values: Any) -> ImageTask:
         with self.storage.transaction():
             task = self.storage.get_task(task_id)
@@ -2098,64 +1893,9 @@ class PhotoStudioService:
         return current is None or current.status == TaskStatus.CANCELLED
 
     def _prompt_version(self, kind: str) -> str:
-        selected = {
-            "image": self.config.prompts.scene_photo_system + self.config.prompts.scene_photo_user,
-            "scene_photo": self.config.prompts.scene_photo_system + self.config.prompts.scene_photo_user,
-            "photo": (
-                self.config.prompts.photo_system
-                + self.config.prompts.photo_user
-                + self.config.prompts.person_reference_prompt
-                + self.config.prompts.outfit_reference_prompt
-                + self.config.prompts.scene_reference_prompt
-            ),
-        }.get(kind, kind)
-        digest = hashlib.sha256(selected.encode("utf-8")).hexdigest()[:16]
+        text = self.config.prompts.planning_instructions if kind == "photo" else kind
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
         return f"{self.config.plugin.config_version}:{kind}:{digest}"
-
-    def _person_reference_requested(self, requested: Any) -> bool:
-        """Return whether this task should try to attach the global person board."""
-
-        return _optional_bool(requested, self.config.references.person_reference_enabled)
-
-    def _person_reference_required(self, requested: Any) -> bool:
-        """Return whether strict mode requires a selectable person board."""
-
-        return bool(self.config.references.require_person_reference) and self._person_reference_requested(requested)
-
-    def _validate_photo_person_config(self, requested: Any) -> None:
-        if (
-            self.config.references.person_reference_enabled
-            and self.config.references.require_person_reference
-            and requested is False
-        ):
-            raise PhotoStudioError("当前配置要求含人物写真必须使用人物参考图，use_person_reference 不能关闭")
-
-    def _validate_photo_person_requirement(self, requested: Any) -> ReferenceAsset:
-        """Require the configured global person reference when enabled.
-
-        Validation is intentionally repeated by the worker so queue delays
-        cannot turn an initially valid task into a text fallback.
-        """
-
-        self._validate_photo_person_config(requested)
-        if not self._person_reference_required(requested):
-            raise PhotoStudioError("当前任务未启用人物参考图")
-        person = self.gallery.get_person()
-        if person is None:
-            raise PhotoStudioError("尚未配置人物参考图；请由管理员先上传或提取人物参考图")
-        if not person.is_selectable:
-            raise PhotoStudioError(
-                f"人物参考图当前状态为 {person.status.value}，必须先由管理员启用或修复后才能生成照片"
-            )
-        return person
-
-    def _resolve_photo_person_reference(self, requested: Any) -> ReferenceAsset | None:
-        """Use an active board when available; otherwise fall back to MaiBot personality text."""
-
-        if self._person_reference_required(requested):
-            return self._validate_photo_person_requirement(requested)
-        person = self.gallery.get_person()
-        return person if person is not None and person.is_selectable else None
 
     async def load_host_identity(self) -> tuple[str, str]:
         """Read MaiBot nickname and personality from host config."""
@@ -2171,18 +1911,10 @@ class PhotoStudioService:
         nickname, personality = await self.load_host_identity()
         return "\n".join(part for part in (nickname, personality) if part)
 
-    def _startup_reference_scan_pending(self) -> bool:
-        task = self._reference_scan_task
-        return task is not None and not task.done()
-
 
 def _prompt_summary(value: str, limit: int = 120) -> str:
     normalized = " ".join(value.split())
     return normalized if len(normalized) <= limit else normalized[: limit - 1] + "…"
-
-
-def _optional_bool(value: Any, default: bool) -> bool:
-    return default if value is None else bool(value)
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -2199,13 +1931,6 @@ def _diagnostic_error(error: BaseException) -> str:
     """Return a stable error category suitable for logs without response text."""
 
     return diagnostic_error(error)
-
-
-def _require_capability_success(result: Any, operation: str) -> None:
-    """Treat SDK capability soft-fail responses like raised failures."""
-
-    if result is False or (isinstance(result, Mapping) and result.get("success") is False):
-        raise PhotoStudioError(f"{operation} failed")
 
 
 __all__ = [

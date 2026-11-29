@@ -117,6 +117,9 @@ def test_schema2_custom_sidebar_and_private_api_bindings() -> None:
     gallery = DECLARATION["pages"][0]
     assert gallery["queries"]["gallery"]["api"] == "webui_gallery_query"
     assert gallery["queries"]["tasks"]["api"] == "webui_task_query"
+    assert set(gallery["queries"]) == {"gallery", "tasks"}
+    assert set(gallery["actions"]) == {"manage", "stage"}
+    assert "step" in gallery["queries"]["tasks"]["parameters"]["operation"]["choices"]
     assert gallery["actions"]["manage"]["api"] == "webui_gallery_action"
     assert gallery["actions"]["stage"]["api"] == "webui_stage_upload"
     assert gallery["uploads"] == {"library": {"action": "stage", "image_max_edge": 2048}}
@@ -159,6 +162,7 @@ def test_structured_union_and_canonical_confirmation_contract() -> None:
         "confidence",
         "type",
         "wearing_scenes",
+        "uses",
         "seasons",
         "styles",
         "room_type",
@@ -197,6 +201,8 @@ def test_self_contained_chinese_accessible_document_and_script_syntax(page_id: s
     assert len(parser.ids) == len(set(parser.ids))
     assert not parser.forbidden and not parser.resources
     assert parser.inline_scripts == 2
+    assert {"task-steps", "task-steps-title"} <= set(parser.ids)
+    assert "nav-settings" not in parser.ids
     assert '<html lang="zh-CN">' in document
     assert 'name="viewport"' in document
     scripts = re.findall(r"<script>(.*?)</script>", document, re.S)
@@ -354,7 +360,7 @@ const scenarios = {
     assert.equal(env.U.safeImage("data:image/svg+xml;base64,YQ=="), null);
     assert.equal(env.U.safeImage("https://private.example/a.png"), null);
     assert.equal(env.U.safeImage("data:image/png;base64,YQ=="), "data:image/png;base64,YQ==");
-    env.U.registerView("tasks", async () => {});
+    env.loadPage(); await flush();
     await env.U.navigate("tasks", { gallery_filters: { search: "测试" } });
     assert.equal(env.U.activeView, "tasks"); assert(env.$("gallery-view").hidden); assert(!env.$("tasks-view").hidden);
     assert.equal(env.calls.filter((call) => call.kind === "navigate").length, 0);
@@ -552,7 +558,12 @@ const scenarios = {
     const env = environment("tasks", { query: async (alias, args, extra, query) => { if (fail && args.operation === "list") throw new Error("查询失败"); return query(alias, args); } });
     env.loadPage(); await flush();
     assert.equal(env.clock.timers.size, 1); assert([...env.clock.timers.values()].some((timer) => timer.ms === 5000));
-    assert(env.$("task-list").textContent.includes("已完成")); assert(env.$("task-list").textContent.includes("只读"));
+    assert(env.$("task-list").textContent.includes("已完成"));
+    const rows = env.$("task-list").children;
+    for (const row of [rows[1], rows[2]]) {
+      const actions = row.children.at(-1).textContent;
+      assert.equal(actions, "详情与过程");
+    }
     const lists = () => env.calls.filter((call) => call.kind === "query" && call.args.operation === "list").length;
     const count = lists(); env.document.visibilityState = "hidden"; env.document.dispatchEvent({ type: "visibilitychange" }); await flush();
     assert.equal(env.clock.timers.size, 0); await env.clock.run(); assert.equal(lists(), count);

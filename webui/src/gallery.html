@@ -11,7 +11,7 @@
   <p id="busy-label" class="busy-label" role="status" aria-live="polite">等待宿主连接…</p>
   <section class="panel" aria-label="筛选与工具栏">
     <div class="filters">
-      <div class="field"><label for="category-filter">素材类别</label><select id="category-filter"><option value="">全部类别</option><option value="person">人物</option><option value="outfit">服装</option><option value="scene">场景</option></select></div>
+      <div class="field"><label for="category-filter">素材类别</label><select id="category-filter"><option value="">全部类别</option><option value="person">人物</option><option value="outfit">服装</option><option value="scene">场景</option><option value="other">其他</option></select></div>
       <div class="field"><label for="status-filter">素材状态</label><select id="status-filter"><option value="">全部状态</option><option value="active">已启用</option><option value="disabled">已停用</option><option value="needs_review">待审核</option></select></div>
       <div class="field grow"><label for="search-filter">搜索名称或标签</label><input id="search-filter" type="search" maxlength="4000" placeholder="输入名称或标签"></div>
       <div class="field"><label for="page-size">每页数量</label><select id="page-size"><option value="12">12 张</option><option value="24">24 张</option></select></div>
@@ -52,7 +52,7 @@
   <div class="dialog-header"><h2 id="upload-title">上传图片</h2><button id="upload-close" type="button">关闭</button></div>
   <div class="dialog-body">
     <p class="note">第一步只上传并暂存，不调用模型；第二步提交才会处理图片。请先编辑名称。JPEG、PNG、WebP，每张源文件最多 65536 KB，宿主将上传副本最长边缩到 2048 像素。</p>
-    <div class="form-grid"><div class="field"><label for="upload-category">目标类别</label><select id="upload-category"><option value="outfit">服装</option><option value="scene">场景</option><option value="person">人物（单张）</option></select></div><div class="field"><label for="upload-operation">处理方式</label><select id="upload-operation"><option value="import">导入已有参考图</option><option value="extract">提取并生成参考板</option><option value="replace" hidden>替换已有参考图</option></select></div></div>
+    <div class="form-grid"><div class="field"><label for="upload-category">目标类别</label><select id="upload-category"><option value="outfit">服装</option><option value="scene">场景</option><option value="other">其他</option><option value="person">人物（单张）</option></select></div><div class="field"><label for="upload-operation">处理方式</label><select id="upload-operation"><option value="import">导入已有参考图</option><option value="extract">提取并生成参考板</option><option value="replace" hidden>替换已有参考图</option></select></div></div>
     <p id="upload-risk" class="note"></p>
     <div class="field"><label for="upload-files">选择图片（最多 20 张；人物单张）</label><input id="upload-files" type="file" accept="image/jpeg,image/png,image/webp" multiple></div>
     <div id="upload-list" class="file-list"></div><p id="upload-progress" class="help" role="status" aria-live="polite">尚未选择图片。</p>

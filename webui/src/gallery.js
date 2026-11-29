@@ -8,13 +8,22 @@
       { key: "confidence", label: "标签置信度（0～1）", type: "number" },
     ],
     outfit: [
+      { key: "appearance_summary", label: "服装描述", type: "string" },
       { key: "type", label: "服装类型", type: "string" },
       { key: "wearing_scenes", label: "适用场景（逗号分隔）", type: "array" },
       { key: "seasons", label: "季节（逗号分隔）", type: "array" },
       { key: "styles", label: "风格（逗号分隔）", type: "array" },
       { key: "confidence", label: "标签置信度（0～1）", type: "number" },
     ],
+    other: [
+      { key: "type", label: "物品类型", type: "string" },
+      { key: "appearance_summary", label: "外观描述", type: "string" },
+      { key: "uses", label: "用途（逗号分隔）", type: "array" },
+      { key: "styles", label: "风格（逗号分隔）", type: "array" },
+      { key: "confidence", label: "标签置信度（0～1）", type: "number" },
+    ],
     scene: [
+      { key: "appearance_summary", label: "空间描述", type: "string" },
       { key: "room_type", label: "空间类型", type: "string" },
       { key: "privacy_eligible", label: "确认属于室内私密空间", type: "boolean" },
       { key: "scene_signature", label: "场景指纹", type: "string" },
@@ -717,7 +726,7 @@
     }
     const carried = navigation.gallery_filters;
     if (U.plainObject(carried)) {
-      if (["", "person", "outfit", "scene"].includes(carried.category)) filters.category = carried.category;
+      if (["", "person", "outfit", "scene", "other"].includes(carried.category)) filters.category = carried.category;
       if (["", "active", "disabled", "needs_review"].includes(carried.status)) filters.status = carried.status;
       if (typeof carried.search === "string") filters.search = carried.search.slice(0, 4000);
       if (Number.isInteger(carried.offset) && carried.offset >= 0) filters.offset = carried.offset;

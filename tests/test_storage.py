@@ -377,12 +377,12 @@ def _legacy_database(path: Path, version: int) -> tuple[dict[str, list[tuple]], 
 
 
 @pytest.mark.parametrize("version", [0, 1])
-def test_legacy_migration_preserves_all_rows_and_table_layout(tmp_path: Path, version: int) -> None:
+def test_legacy_migration_preserves_all_rows_and_indexes(tmp_path: Path, version: int) -> None:
     database = tmp_path / "legacy.sqlite3"
     old_rows, old_schema = _legacy_database(database, version)
     with SQLiteStorage(database) as storage:
-        assert storage.SCHEMA_VERSION == 2
-        assert storage.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert storage.SCHEMA_VERSION == 4
+        assert storage.connection.execute("PRAGMA user_version").fetchone()[0] == 4
         assert storage.connection.execute("PRAGMA foreign_key_check").fetchall() == []
         for table, expected in old_rows.items():
             assert [tuple(row) for row in storage.connection.execute(f"SELECT * FROM {table}")] == expected
@@ -390,7 +390,12 @@ def test_legacy_migration_preserves_all_rows_and_table_layout(tmp_path: Path, ve
             actual = storage.connection.execute(
                 "SELECT rootpage, sql FROM sqlite_master WHERE name = ?", (name,)
             ).fetchone()
-            assert tuple(actual) == (rootpage, sql)
+            if name == "reference_assets":
+                assert "'other'" in actual[1]
+            elif name == "legacy_asset_marker":
+                assert actual[1] == sql
+            else:
+                assert tuple(actual) == (rootpage, sql)
         asset = storage.get_reference_asset("legacy-asset")
         task = storage.get_task("legacy-task")
         assert asset is not None and task is not None
@@ -403,16 +408,16 @@ def test_legacy_migration_preserves_all_rows_and_table_layout(tmp_path: Path, ve
         storage.begin_request("1" * 32, "retag", "a" * 64)
 
     with SQLiteStorage(database) as reopened:
-        assert reopened.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert reopened.connection.execute("PRAGMA user_version").fetchone()[0] == 4
         assert reopened.get_request("1" * 32)["state"] == "preparing"  # type: ignore[index]
         for table, expected in old_rows.items():
             assert [tuple(row) for row in reopened.connection.execute(f"SELECT * FROM {table}")] == expected
 
 
-def test_new_v0_database_and_v2_reopen_are_idempotent(tmp_path: Path) -> None:
+def test_new_database_and_reopen_are_idempotent(tmp_path: Path) -> None:
     database = tmp_path / "new.sqlite3"
     with SQLiteStorage(database) as storage:
-        assert storage.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert storage.connection.execute("PRAGMA user_version").fetchone()[0] == 4
         expected_columns = (
             "request_id",
             "parameter_hash",
@@ -433,14 +438,14 @@ def test_new_v0_database_and_v2_reopen_are_idempotent(tmp_path: Path) -> None:
 
     for _ in range(2):
         with SQLiteStorage(database) as reopened:
-            assert reopened.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert reopened.connection.execute("PRAGMA user_version").fetchone()[0] == 4
             assert reopened.get_request("2" * 32) == receipt
             assert [
                 tuple(row) for row in reopened.connection.execute("SELECT * FROM sqlite_master ORDER BY name")
             ] == schema
 
 
-@pytest.mark.parametrize("version", [3, 99])
+@pytest.mark.parametrize("version", [5, 99])
 def test_future_schema_is_rejected_without_downgrading_or_mutation(tmp_path: Path, version: int) -> None:
     database = tmp_path / "future.sqlite3"
     with sqlite3.connect(database) as connection:

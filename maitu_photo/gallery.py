@@ -384,6 +384,18 @@ class ReferenceGallery:
         new write if persistence fails midway.
         """
 
+        evicted = self.capacity_evictions(category, limit=limit, policy=policy, automatic_backfill=automatic_backfill)
+        for asset in evicted:
+            deleted = self.storage.set_reference_status(asset.id, AssetStatus.DELETED)
+            deleted.selection_metadata["evicted_by_capacity"] = True
+            self.storage.update_reference_asset(deleted)
+        return evicted
+
+    def capacity_evictions(
+        self, category: ReferenceCategory | str, *, limit: int, policy: str, automatic_backfill: bool,
+    ) -> list[ReferenceAsset]:
+        """检查新增一个素材所需的容量并列出可淘汰条目。"""
+
         category = ReferenceCategory(category)
         if limit < 1:
             raise ValueError("reference capacity must be positive")
@@ -405,12 +417,7 @@ class ReferenceGallery:
             raise ReferenceCapacityError(
                 f"{category.value} reference gallery is full and has no evictable automatic backfill"
             )
-        evicted = candidates[:needed]
-        for asset in evicted:
-            deleted = self.storage.set_reference_status(asset.id, AssetStatus.DELETED)
-            deleted.selection_metadata["evicted_by_capacity"] = True
-            self.storage.update_reference_asset(deleted)
-        return evicted
+        return candidates[:needed]
 
     def record_task_selection(
         self,

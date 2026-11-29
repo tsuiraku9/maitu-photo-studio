@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Any, Callable
 
 try:  # pragma: no cover - exercised by MaiBot and SDK integration tests
-    from maibot_sdk import API, CONFIG_RELOAD_SCOPE_SELF, Command, MaiBotPlugin, Tool
+    from maibot_sdk import API, CONFIG_RELOAD_SCOPE_SELF, Command, HookHandler, MaiBotPlugin, Tool
     from maibot_sdk.types import ToolParameterInfo as _ToolParameterInfo
     from maibot_sdk.types import ToolParamType
 
@@ -64,6 +64,9 @@ except ImportError:  # pragma: no cover - local tests use this lightweight surfa
             parameters_raw=parameters if isinstance(parameters, dict) else {},
             **metadata,
         )
+
+    def HookHandler(hook: str, *, name: str, **metadata: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        return _component("hook_handler", name, hook=hook, **metadata)
 
     def Command(
         name: str,

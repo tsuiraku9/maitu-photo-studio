@@ -249,8 +249,7 @@ def test_images_edit_preserves_reference_order_in_multipart_body() -> None:
     assert b'name="moderation"' in body
     assert b'name="background"' in body and b"opaque" in body
     assert b'name="vendor_options"' in body and b'{"weights":[1,true]}' in body
-    assert b"reference-0.jpeg" in body
-    assert b"reference-1.jpeg" in body
+    assert body.index(b"reference-1.jpeg") < body.index(first) < body.index(b"reference-2.jpeg") < body.index(second)
 
 
 def test_images_edit_uses_eager_post_for_compatible_gateways() -> None:

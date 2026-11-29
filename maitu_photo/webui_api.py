@@ -16,6 +16,7 @@ from PIL import Image
 from .compression import HARD_MAX_TARGET_BYTES, CompressionConfig, CompressionResult, compress_image
 from .gallery import GalleryError, ReferenceNotFoundError, ReferenceNotSelectableError, ReferenceVersionConflictError
 from .gallery_management import GalleryManagement
+from .model_usage import summarize_usage
 from .models import ImageTask, ReferenceAsset, ReferenceCategory, TaskStatus
 from .reference_service import ReferenceTagValidationError, validate_reference_tags
 from .sizes import kb_to_bytes
@@ -26,8 +27,9 @@ _ID = re.compile(r"(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\
 _ASSET_ID = re.compile(r"[0-9a-f]{32}\Z")
 _TAG_FIELDS = {
     "person": ["appearance_summary", "confidence"],
-    "outfit": ["type", "wearing_scenes", "seasons", "styles", "confidence"],
-    "scene": ["room_type", "privacy_eligible", "scene_signature", "confidence"],
+    "outfit": ["type", "appearance_summary", "wearing_scenes", "seasons", "styles", "confidence"],
+    "scene": ["room_type", "appearance_summary", "privacy_eligible", "scene_signature", "confidence"],
+    "other": ["type", "appearance_summary", "uses", "styles", "confidence"],
 }
 _SUBMIT_FIELDS = {
     "operation",
@@ -169,7 +171,20 @@ class PhotoWebUI:
             return _budget({"items": [self._task_data(task) for task in tasks], "total": total})
         if operation == "detail":
             self._keys(args, {"task_id"})
-            return _budget({"task": self._task_data(self._task(_asset_id(args.get("task_id"))), detail=True)})
+            task = self._task(_asset_id(args.get("task_id")))
+            steps = self.storage.task_step_headers(task.id)
+            usage = summarize_usage(step["model_usage"] for step in steps if "model_usage" in step)
+            return _budget({"task": self._task_data(task, detail=True), "steps": steps, "model_usage": usage})
+        if operation == "step":
+            self._keys(args, {"task_id", "step_id", "section", "offset"})
+            section = args.get("section")
+            if section not in ("input", "output"):
+                raise ValueError("请选择步骤的输入或输出")
+            content, next_offset = self.storage.task_step_content(
+                _asset_id(args.get("task_id")), self._int(args.get("step_id"), 1, 2**53 - 1),
+                section, self._int(args.get("offset", 0), 0, 2**31 - 1),
+            )
+            return _budget({"content": content, "next_offset": next_offset})
         if operation == "image":
             self._keys(args, {"task_id"})
             return self.images.query_task(self._task(_asset_id(args.get("task_id"))))
@@ -542,9 +557,7 @@ class PhotoWebUI:
             "result_cleaned": bool(task.result_metadata.get("result_cleaned_at")),
             "delivery_status": "none"
             if not photo or task.request.get("delivery") == "none"
-            else ("sent" if image_sent else "failed" if task.result_metadata.get("delivery_failed") else "pending"),
-            "planner_notified": bool(task.planner_notified_at),
-            "notification_failed": bool(task.result_metadata.get("notification_error")),
+            else ("sent" if image_sent else task.result_metadata.get("delivery_state", "pending")),
             "output_image": {
                 key: output[key]
                 for key in ("enabled", "compressed", "original_kb", "size_kb", "width", "height", "format")
@@ -553,9 +566,9 @@ class PhotoWebUI:
             "asset_id": task.result_metadata.get("asset_id", ""),
             "asset_status": task.result_metadata.get("asset_status", ""),
             "error": (
-                "发送图片压缩失败，生成原图已保留；请检查压缩限制并在原入口处理"
+                "发送图压缩失败，成片可在此处预览。"
                 if task.result_metadata.get("compression_failed")
-                else "任务处理失败，请检查插件日志；重新提交可能重复计费"
+                else "任务失败。展开执行过程查看发生错误的步骤。"
             )
             if task.error_message and task.status != TaskStatus.CANCELLED
             else "",
@@ -564,12 +577,21 @@ class PhotoWebUI:
             "batch_id": task.request.get("batch_id", ""),
             "paid_request_started": task.paid_request_started,
             "duplicate": task.result_metadata.get("duplicate", False),
+            "backfill_skipped": bool(task.result_metadata.get("backfill_skipped")),
             "can_cancel": webui and not task.terminal,
             "can_retry": retry_payload_available,
         }
         if detail:
+            result["backfill_task_ids"] = task.result_metadata.get("backfill_task_ids", [])
+            result["source_use"] = task.result_metadata.get("source_use", "")
+            if "image_attachments" in task.result_metadata:
+                result["image_attachments"] = task.result_metadata["image_attachments"]
+            result["planning_completed"] = bool(task.result_metadata.get("planning_completed"))
             result["references"] = [
-                {"role": item.role, "asset_id": item.asset_id or "", "source": item.selection_source}
+                {
+                    "role": item.role, "asset_id": item.asset_id or "", "source": item.selection_source,
+                    "usage": item.selection_metadata.get("usage", ""),
+                }
                 for item in self.storage.list_task_references(task.id)
             ]
         return result

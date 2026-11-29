@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "maitu-photo-studio"
-version = "0.4.1"
+version = "1.0.0"
 description = "MaiBot realistic photo generation and reference gallery plugin"
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.27.0",
-    "maibot-plugin-sdk>=2.12.0,<3.0.0",
+    "maibot-plugin-sdk>=2.23.0,<3.0.0",
     "Pillow>=11.0.0",
 ]
 
@@ -27,7 +27,7 @@ py-modules = ["plugin"]
 include = ["maitu_photo*"]
 
 [tool.setuptools.data-files]
-"." = ["_manifest.json", "webui.json", "README.md", "requirements.txt"]
+"." = ["_manifest.json", "webui.json", "README.md", "requirements.txt", "config.default.toml", "PLAN-1.0.0.md"]
 "webui" = ["webui/gallery.html"]
 "scripts" = ["scripts/migrate_config_v040.py"]
 

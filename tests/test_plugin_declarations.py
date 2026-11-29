@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,29 +25,31 @@ def test_manifest_declares_host_config_capability() -> None:
     manifest = json.loads((Path(__file__).parents[1] / "_manifest.json").read_text(encoding="utf-8"))
 
     assert "config.get" in manifest["capabilities"]
-    assert manifest["host_application"]["min_version"] == "1.3.6"
-    assert manifest["sdk"]["min_version"] == "2.12.0"
+    assert manifest["host_application"]["min_version"] == "1.4.0"
+    assert manifest["sdk"]["min_version"] == "2.23.0"
     assert "webui.claim_upload" in manifest["capabilities"]
+    assert {"maisaka.context.append", "maisaka.proactive.trigger"} <= set(manifest["capabilities"])
 
 
-def test_component_metadata_uses_configured_descriptions_and_prefix() -> None:
+def test_component_metadata_binds_tools_and_uses_configured_prefix() -> None:
     config = PhotoPluginConfig()
     config.plugin.command_prefix = "/photo"
-    config.prompts.generate_scene_photo_brief = "custom scene photo tool"
-    config.prompts.generate_scene_photo_description = "custom description field"
+    config.prompts.generate_photo_tool.brief = "拍一帧日常"
+    config.prompts.generate_photo_tool.parameters["description"] = "这次拍的主题"
     plugin = MaiTuPhotoPlugin()
     _inject_config(plugin, config)
-
     components = {item["name"]: item for item in plugin.get_components()}
-
-    scene_tool = components["generate_scene_photo"]["metadata"]
-    assert scene_tool["description"] == "custom scene photo tool"
-    parameters = {item["name"]: item for item in scene_tool["parameters"]}
-    assert parameters["description"]["description"] == "custom description field"
-    assert scene_tool["invoke_method"] == "plugin.invoke_action"
-    assert scene_tool["parameters_raw"]["additionalProperties"] is False
-    assert scene_tool["parameters_raw"]["properties"]["description"]["description"] == "custom description field"
-    assert "stream_id" not in scene_tool["parameters_raw"]["properties"]
+    metadata = components["generate_photo"]["metadata"]
+    assert metadata["invoke_method"] == "plugin.invoke_action"
+    assert metadata["brief_description"] == "拍一帧日常"
+    assert metadata["description"] == f"拍一帧日常\n{config.prompts.generate_photo_tool.detailed}"
+    status = components["get_image_task_status"]["metadata"]
+    assert "拍摄或发送出现异常" in status["detailed_description"]
+    assert "同一次异常只查询一次" in status["detailed_description"]
+    schema = metadata["parameters_raw"]
+    assert schema["additionalProperties"] is False
+    assert set(schema["properties"]) == {"description"}
+    assert schema["properties"]["description"]["description"] == "这次拍的主题"
     assert components["maitu_admin"]["metadata"]["command_pattern"] == r"^/photo(?:\s+.*)?$"
 
 
@@ -57,7 +60,7 @@ def test_components_can_be_discovered_before_config_injection() -> None:
 
     assert {item["name"] for item in components} == {
         "maitu_admin",
-        "generate_scene_photo",
+        "photo_tool_results",
         "generate_photo",
         "get_image_task_status",
         "webui_gallery_query",
@@ -70,7 +73,8 @@ def test_components_can_be_discovered_before_config_injection() -> None:
 def test_webui_apis_are_static_private_components() -> None:
     plugin = MaiTuPhotoPlugin()
     components = {item["name"]: item for item in plugin.get_components()}
-    for name in ("webui_gallery_query", "webui_task_query", "webui_gallery_action", "webui_stage_upload"):
+    assert len([name for name in components if name.startswith("webui_")]) == 4
+    for name in (name for name in components if name.startswith("webui_")):
         declaration = components[name]
         assert str(declaration["type"]).casefold() == "api"
         assert declaration["metadata"]["public"] is False
@@ -100,7 +104,7 @@ def test_gallery_tool_is_never_registered_for_planner() -> None:
     assert "manage_reference_gallery" not in {item["name"] for item in plugin.get_components()}
 
 
-def test_gallery_handler_rejects_non_admin_command_invocation() -> None:
+def test_gallery_command_requires_admin() -> None:
     config = PhotoPluginConfig()
     config.plugin.admin_user_ids = ["qq:admin"]
     plugin = MaiTuPhotoPlugin()
@@ -112,63 +116,29 @@ def test_gallery_handler_rejects_non_admin_command_invocation() -> None:
         "message_info": {"user_info": {"user_id": "ordinary"}},
     }
 
-    result = asyncio.run(
-        plugin.handle_manage_reference_gallery(
-            operation="list",
-            stream_id="s1",
-            message=message,
-        )
-    )
+    async def send_text(text, stream_id):
+        assert stream_id == "s1"
 
-    assert result["success"] is False
-    assert "管理员" in result["error"]
+    plugin._ctx = SimpleNamespace(send=SimpleNamespace(text=send_text), logger=logging.getLogger(__name__))
+    ok, error, _ = asyncio.run(plugin.handle_admin_command(stream_id="s1", message=message, text="/maitu 帮助"))
+    assert not ok and "管理员" in error
 
 
-def test_gallery_handler_allows_admin_command_invocation() -> None:
+def test_gallery_command_allows_admin_invocation() -> None:
     config = PhotoPluginConfig()
     config.plugin.admin_user_ids = ["qq:admin"]
     plugin = MaiTuPhotoPlugin()
     _inject_config(plugin, config)
-    message = {
-        "message_id": "m1",
-        "session_id": "s1",
-        "platform": "qq",
-        "message_info": {"user_info": {"user_id": "admin"}},
-    }
+    message = {"message_id": "m1", "session_id": "s1", "platform": "qq", "message_info": {"user_info": {"user_id": "admin"}}}
+    messages = []
 
-    async def fake_manage_reference(*args: object, **kwargs: object) -> dict[str, object]:
-        return {"success": True, "operation": kwargs["operation"]}
+    async def send_text(text, stream_id):
+        messages.append((text, stream_id))
 
-    plugin._manage_reference = fake_manage_reference  # type: ignore[method-assign]
-    result = asyncio.run(
-        plugin.handle_manage_reference_gallery(
-            operation="list",
-            stream_id="s1",
-            message=message,
-        )
-    )
-
-    assert result == {"success": True, "operation": "list"}
-
-
-def test_gallery_tool_rejects_action_rpc_even_with_spoofed_admin_fields() -> None:
-    config = PhotoPluginConfig()
-    config.plugin.admin_user_ids = ["qq:admin"]
-    plugin = MaiTuPhotoPlugin()
-    _inject_config(plugin, config)
-
-    result = asyncio.run(
-        plugin.handle_manage_reference_gallery(
-            operation="list",
-            action_data={"operation": "list", "platform": "qq", "user_id": "admin"},
-            stream_id="trusted-stream",
-            platform="qq",
-            user_id="admin",
-        )
-    )
-
-    assert result["success"] is False
-    assert "/maitu" in result["error"]
+    plugin._ctx = SimpleNamespace(send=SimpleNamespace(text=send_text), logger=logging.getLogger(__name__))
+    ok, text, _ = asyncio.run(plugin.handle_admin_command(stream_id="s1", message=message, text="/maitu 帮助"))
+    assert ok and "/maitu 参考" in text
+    assert messages == [(text, "s1")]
 
 
 def test_invocation_falls_back_to_private_stream_scope() -> None:

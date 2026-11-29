@@ -6,7 +6,6 @@ import pytest
 from maibot_sdk.config import generate_plugin_config_schema
 
 from maitu_photo.config import (
-    ContinuitySection,
     LoggingSection,
     ModelTaskSection,
     OpenAISection,
@@ -16,24 +15,63 @@ from maitu_photo.config import (
     PromptSection,
     ReferenceSection,
     TaskSection,
-    ToolDescriptionSection,
 )
-from maitu_photo.prompts import PromptService, PromptTemplateError
 
 _CHINESE_TEXT = re.compile(r"[\u4e00-\u9fff]")
 
 
+@pytest.mark.parametrize("capacity,candidates,timeout,expected", [
+    (17, 5, 45.0, (17, 5, 45.0)),
+    (3000, 12, 600.0, (50, 3, 60.0)),
+])
+def test_upgrade_from_041_uses_new_defaults_when_old_settings_do_not_fit(
+    capacity: int, candidates: int, timeout: float, expected: tuple[int, int, float],
+) -> None:
+    from plugin import create_plugin
+
+    plugin = create_plugin()
+    old_config = {
+        "plugin": {"config_version": "1.9.2", "enabled": False},
+        "openai": {
+            "api_key": "synthetic-key", "generation_model": "photo-model",
+            "reference_extra_params": {"input_fidelity": "high"},
+        },
+        "model_tasks": {"selection_candidate_limit_per_category": candidates, "rpc_timeout_seconds": timeout},
+        "references": {"max_outfit_references": capacity, "max_scene_references": 24, "auto_backfill": True},
+        "prompts": {"planner_success": "旧版接话提示", "tag_outfit": "自定义服装标签指令"},
+    }
+    normalized, changed = plugin.normalize_plugin_config(old_config)
+    assert changed
+    migrated = PhotoPluginConfig.model_validate(normalized)
+    assert migrated.plugin.config_version == "2.7.0" and not migrated.plugin.enabled
+    assert migrated.openai.api_key == "synthetic-key"
+    assert migrated.openai.generation_model == "photo-model"
+    assert migrated.openai.reference_extra_params == {}
+    assert migrated.studio.max_scene_references == 24
+    assert (
+        migrated.studio.max_outfit_references,
+        migrated.studio.candidates_per_category,
+        migrated.model_tasks.rpc_timeout_seconds,
+    ) == expected
+    assert not migrated.studio.auto_backfill_outfit and not migrated.studio.auto_backfill_scene
+    assert migrated.prompts.planner_success == PromptSection().planner_success
+    assert migrated.prompts.tag_outfit == "自定义服装标签指令"
+    normalized_again, changed = plugin.normalize_plugin_config(normalized)
+    assert normalized_again == normalized and not changed
+
+
 def test_every_webui_field_has_chinese_label_description_and_hint() -> None:
     config = PhotoPluginConfig()
-    assert config.plugin.config_version == "1.9.2"
-    assert config.model_tasks.rpc_timeout_seconds == 30.0
-    assert config.model_tasks.selection_candidate_limit_per_category == 12
-    assert config.references.require_person_reference is True
+    assert config.plugin.config_version == "2.7.0"
+    assert config.model_tasks.rpc_timeout_seconds == 60.0
+    assert config.model_tasks.planning_task_name == "vlm"
+    assert not hasattr(config.model_tasks, "embedding_task_name")
+    assert not hasattr(config.output, "quote_group_request")
+    assert not hasattr(config.prompts, "queued")
     assert not hasattr(config.references, "planner_gallery_management_enabled")
     schema = generate_plugin_config_schema(PhotoPluginConfig)
     fields = [field for section in schema["sections"].values() for field in section["fields"].values()]
 
-    assert len(fields) == 125
     for field in fields:
         assert _CHINESE_TEXT.search(field["label"]), field["name"]
         assert _CHINESE_TEXT.search(field["description"]), field["name"]
@@ -42,12 +80,22 @@ def test_every_webui_field_has_chinese_label_description_and_hint() -> None:
         assert "3×2" not in field["hint"] and "3x2" not in field["hint"].casefold(), field["name"]
         assert "2×2" not in field["hint"] and "2x2" not in field["hint"].casefold(), field["name"]
     prompt_fields = schema["sections"]["prompts"]["fields"]
-    assert "{description}" in prompt_fields["scene_photo_user"]["hint"]
-    assert "{person_prompt}" in prompt_fields["photo_user"]["hint"]
-    assert "generate_scene_photo" in prompt_fields["generate_scene_photo_brief"]["hint"]
-    assert prompt_fields["generate_scene_photo_brief"]["ui_type"] == "textarea"
-    assert "3×2" in config.prompts.extract_person
-    assert "2×2" in config.prompts.extract_outfit
+    assert prompt_fields["planning_instructions"]["ui_type"] == "textarea"
+    assert prompt_fields["backfill_extraction"]["ui_type"] == "textarea"
+    studio_fields = schema["sections"]["studio"]["fields"]
+    assert config.studio.include_planner_context is True
+    assert config.studio.include_tool_results is False
+    assert config.studio.include_personality is False
+    assert config.studio.daily_start_time == "04:00"
+    assert config.studio.max_daily_photos == 1
+    assert config.studio.reference_search_mode == "embedding"
+    assert set(PhotoPluginConfig.model_json_schema()["$defs"]["StudioSection"]["properties"]["reference_search_mode"]["enum"]) == {
+        "embedding", "tags",
+    }
+    assert {name for name in studio_fields if name.startswith("auto_backfill")} == {
+        "auto_backfill_outfit", "auto_backfill_scene",
+    }
+    assert not config.studio.auto_backfill_outfit and not config.studio.auto_backfill_scene
     openai_fields = schema["sections"]["openai"]["fields"]
     assert "images_json" in openai_fields["generation_mode"]["hint"]
     assert "chat_completions" in openai_fields["generation_mode"]["hint"]
@@ -185,61 +233,8 @@ def test_legacy_planner_gallery_flag_is_dropped() -> None:
     assert not hasattr(config.references, "planner_gallery_management_enabled")
 
 
-def test_reference_constraint_prompts_are_editable() -> None:
-    config = PhotoPluginConfig()
-
-    assert "面部与身份" in config.prompts.person_reference_prompt
-    assert "服装参考图" in config.prompts.outfit_reference_prompt
-    assert "空间结构" in config.prompts.scene_reference_prompt
-
-    custom = PhotoPluginConfig.model_validate(
-        {
-            "prompts": {
-                "person_reference_prompt": "自定义人物约束",
-                "outfit_reference_prompt": "自定义服装约束",
-                "scene_reference_prompt": "自定义场景约束",
-            }
-        }
-    )
-    assert custom.prompts.person_reference_prompt == "自定义人物约束"
-    assert custom.prompts.outfit_reference_prompt == "自定义服装约束"
-    assert custom.prompts.scene_reference_prompt == "自定义场景约束"
-
-
 def test_default_scene_tag_prompt_requests_privacy_eligibility() -> None:
     assert '"privacy_eligible":false' in PhotoPluginConfig().prompts.tag_scene
-
-
-def test_generation_templates_do_not_expose_reference_labels() -> None:
-    config = PhotoPluginConfig()
-    schema = generate_plugin_config_schema(PhotoPluginConfig)
-    prompt_fields = schema["sections"]["prompts"]["fields"]
-
-    assert "reference_labels" not in config.prompts.photo_user
-    assert "reference_labels" not in config.prompts.scene_photo_user
-    assert "reference_labels" not in prompt_fields["photo_user"]["hint"]
-    assert "reference_labels" not in prompt_fields["scene_photo_user"]["hint"]
-
-
-@pytest.mark.parametrize("field_name", ["photo_user", "scene_photo_user"])
-def test_generation_templates_reject_removed_reference_labels_placeholder(field_name: str) -> None:
-    with pytest.raises(ValueError, match="reference_labels 已不再支持"):
-        PhotoPluginConfig.model_validate({"prompts": {field_name: "参考图说明：{reference_labels}"}})
-
-
-def test_prompt_renderer_defensively_rejects_removed_reference_labels_placeholder() -> None:
-    config = PhotoPluginConfig()
-    object.__setattr__(config.prompts, "photo_user", "参考图说明：{reference_labels}")
-
-    with pytest.raises(PromptTemplateError, match="reference_labels"):
-        PromptService(config.prompts).render(
-            "photo_user",
-            description="拍摄需求",
-            person_prompt="人物约束",
-            outfit_prompt="服装约束",
-            scene_prompt="场景约束",
-            negative_prompt="负面词",
-        )
 
 
 def test_generation_retry_settings_have_safe_defaults_and_bounds() -> None:
@@ -261,31 +256,16 @@ def test_generation_retry_settings_have_safe_defaults_and_bounds() -> None:
 @pytest.mark.parametrize(
     ("field_name", "value", "message"),
     [
-        ("rpc_timeout_seconds", 0, "RPC 超时必须大于 0"),
-        ("rpc_timeout_seconds", -1, "RPC 超时必须大于 0"),
-        ("rpc_timeout_seconds", float("inf"), "RPC 超时必须大于 0"),
-        ("rpc_timeout_seconds", float("nan"), "RPC 超时必须大于 0"),
-        ("selection_candidate_limit_per_category", 0, "候选数量必须大于 0"),
-        ("selection_candidate_limit_per_category", -1, "候选数量必须大于 0"),
-        ("rpc_timeout_seconds", True, "不能使用布尔值"),
-        ("selection_candidate_limit_per_category", False, "不能使用布尔值"),
+        ("rpc_timeout_seconds", 0, "rpc_timeout_seconds"),
+        ("rpc_timeout_seconds", -1, "rpc_timeout_seconds"),
+        ("rpc_timeout_seconds", float("inf"), "rpc_timeout_seconds"),
+        ("rpc_timeout_seconds", float("nan"), "rpc_timeout_seconds"),
+        ("rpc_timeout_seconds", True, "模型超时请填写秒数"),
     ],
 )
-def test_model_task_rpc_timeout_and_candidate_limit_validation(field_name: str, value: object, message: str) -> None:
+def test_model_task_rpc_timeout_validation(field_name: str, value: object, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         PhotoPluginConfig.model_validate({"model_tasks": {field_name: value}})
-
-
-def test_legacy_broken_scene_tag_prompt_is_migrated() -> None:
-    legacy_prompt = (
-        "请分析场景参考板并只输出符合 Schema 的 JSON："
-        '{{"room_type":"","scene_signature":"","confidence":0}}。'
-        "时间和光线由每次生图任务自行判断；confidence 必须是 0 到 1 之间的小数。"
-    )
-
-    config = PhotoPluginConfig.model_validate({"prompts": {"tag_scene": legacy_prompt}})
-
-    assert '"privacy_eligible":false' in config.prompts.tag_scene
 
 
 def test_every_config_section_has_chinese_title_and_description() -> None:
@@ -296,7 +276,7 @@ def test_every_config_section_has_chinese_title_and_description() -> None:
         "openai",
         "model_tasks",
         "references",
-        "continuity",
+        "studio",
         "tasks",
         "output",
         "logging",
@@ -305,44 +285,3 @@ def test_every_config_section_has_chinese_title_and_description() -> None:
     for section in schema["sections"].values():
         assert _CHINESE_TEXT.search(section["title"]), section["name"]
         assert _CHINESE_TEXT.search(section["description"]), section["name"]
-
-
-def test_nested_tool_description_fields_keep_chinese_webui_metadata() -> None:
-    config_models = (
-        PluginSection,
-        OpenAISection,
-        ModelTaskSection,
-        ReferenceSection,
-        ContinuitySection,
-        TaskSection,
-        OutputSection,
-        LoggingSection,
-        ToolDescriptionSection,
-        PromptSection,
-    )
-
-    for config_model in config_models:
-        for field_name, field in config_model.model_fields.items():
-            metadata = field.json_schema_extra
-            assert isinstance(metadata, dict), f"{config_model.__name__}.{field_name}"
-            assert _CHINESE_TEXT.search(str(metadata.get("label", ""))), field_name
-            assert _CHINESE_TEXT.search(str(metadata.get("hint", ""))), field_name
-
-
-def test_legacy_nested_tool_sections_flatten_into_webui_fields() -> None:
-    config = PhotoPluginConfig.model_validate(
-        {
-            "prompts": {
-                "generate_scene_photo_tool": {
-                    "brief": "legacy scene brief",
-                    "detailed": "legacy scene detailed",
-                    "parameters": {"description": "legacy scene description"},
-                }
-            }
-        }
-    )
-
-    assert config.prompts.generate_scene_photo_brief == "legacy scene brief"
-    assert config.prompts.generate_scene_photo_detailed == "legacy scene detailed"
-    assert config.prompts.generate_scene_photo_description == "legacy scene description"
-    assert config.prompts.generate_scene_photo_tool.brief == "legacy scene brief"

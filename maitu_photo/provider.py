@@ -28,6 +28,8 @@ from urllib.parse import unquote_to_bytes, urljoin, urlsplit
 import httpx
 
 from .logging_utils import redact_text
+from .model_usage import image_provider_tokens
+from .task_trace import chat_prompt_outline, task_step
 
 DEFAULT_TIMEOUT = 120.0
 DEFAULT_MAX_RESPONSE_BYTES = 25 * 1024 * 1024
@@ -549,40 +551,57 @@ class OpenAICompatibleProvider:
             raise ProviderConfigError("image model is not configured")
         return selected
 
-    async def _post_json(self, endpoint: str, payload: Mapping[str, Any]) -> httpx.Response:
-        try:
-            response = await self.client.post(
-                endpoint,
-                headers=self._headers(json_request=True),
-                json=dict(payload),
-                timeout=self.timeout,
-            )
-        except httpx.TimeoutException as exc:
-            raise ProviderNetworkError("image provider request timed out") from exc
-        except httpx.RequestError as exc:
-            raise ProviderNetworkError(f"image provider request failed: {self._safe_text(exc)}") from exc
-        return self._check_response(response)
+    async def _post_image_request(
+        self, route: str, payload: Mapping[str, Any],
+        *, files: Sequence[tuple[str, tuple[str, bytes, str]]] = (),
+    ) -> list[GeneratedImage]:
+        settings = dict(payload)
+        if "messages" in settings:
+            settings["messages"] = chat_prompt_outline(settings["messages"])
+        if "image" in settings:
+            settings["image"] = "[参考图]"
+        if "images" in settings:
+            settings["images"] = ["[参考图]"] * len(settings["images"])
+        with task_step("请求生图接口", 接口=f"/{route}", 请求参数=settings, 文件数=len(files)) as step:
+            model = payload["model"]
+            models = [model[:256]] if isinstance(model, str) and model else []
+            usage = step["model_usage"] = {"kind": "image", "models": models, "tokens": {}}
+            request_fields = {"data": dict(payload), "files": list(files)} if files else {"json": dict(payload)}
+            try:
+                response = await self.client.post(
+                    self.endpoint(route), headers=self._headers(json_request=not files), timeout=self.timeout,
+                    **request_fields,
+                )
+            except httpx.TimeoutException as exc:
+                raise ProviderNetworkError("image provider request timed out") from exc
+            except httpx.RequestError as exc:
+                raise ProviderNetworkError(f"image provider request failed: {self._safe_text(exc)}") from exc
+            step["HTTP 状态"] = response.status_code
+            body = await self._read_image_response(response)
+            content_type = response.headers.get("content-type", "").lower()
+            result_json: Any = None
+            json_error: ValueError | None = None
+            if body is not None and not content_type.startswith("image/"):
+                try:
+                    result_json = response.json()
+                except ValueError as exc:
+                    json_error = exc
+            if isinstance(result_json, Mapping):
+                model = result_json.get("model")
+                if isinstance(model, str) and model:
+                    usage["models"] = [model[:256]]
+                usage["tokens"] = image_provider_tokens(result_json)
+            if response.status_code >= 400:
+                raise ProviderHTTPError(
+                    f"provider returned HTTP {response.status_code}: {self._safe_text(_json_safe_excerpt(response))}",
+                    status_code=response.status_code,
+                    retryable=response.status_code == 429 or response.status_code >= 500,
+                )
 
-    async def _post_multipart(
-        self,
-        endpoint: str,
-        *,
-        data: Mapping[str, Any],
-        files: Sequence[tuple[str, tuple[str, bytes, str]]],
-    ) -> httpx.Response:
-        try:
-            response = await self.client.post(
-                endpoint,
-                headers=self._headers(json_request=False),
-                data=dict(data),
-                files=list(files),
-                timeout=self.timeout,
-            )
-        except httpx.TimeoutException as exc:
-            raise ProviderNetworkError("image provider request timed out") from exc
-        except httpx.RequestError as exc:
-            raise ProviderNetworkError(f"image provider request failed: {self._safe_text(exc)}") from exc
-        return self._check_response(response)
+        with task_step("解析生图结果") as step:
+            images = await self._parse_response(response.content, content_type, result_json, json_error)
+            step["图片"] = [{"格式": image.media_type, "字节数": len(image.data)} for image in images]
+            return images
 
     async def _read_limited_body(self, response: httpx.Response, limit_error: str) -> bytes:
         content_length = response.headers.get("content-length")
@@ -602,31 +621,34 @@ class OpenAICompatibleProvider:
             chunks.append(chunk)
         return b"".join(chunks)
 
-    def _check_response(self, response: httpx.Response) -> httpx.Response:
+    async def _read_image_response(self, response: httpx.Response) -> bytes | None:
+        limit_error = "provider response exceeds configured size limit"
         content_length = response.headers.get("content-length")
         if content_length:
             try:
                 if int(content_length) > self.max_response_bytes:
-                    raise ProviderResponseError("provider response exceeds configured size limit")
+                    raise ProviderResponseError(limit_error)
             except ValueError:
                 pass
-        if response.status_code >= 400:
-            retryable = response.status_code == 429 or response.status_code >= 500
-            raise ProviderHTTPError(
-                f"provider returned HTTP {response.status_code}: {self._safe_text(_json_safe_excerpt(response))}",
-                status_code=response.status_code,
-                retryable=retryable,
-            )
         try:
-            if len(response.content) > self.max_response_bytes:
-                raise ProviderResponseError("provider response exceeds configured size limit")
+            body = response.content
         except httpx.ResponseNotRead:
-            # Custom streaming transports may defer content; parsers will read
-            # and apply the same check below.
-            pass
-        return response
+            if response.status_code >= 400:
+                return None
+            body = await response.aread()
+        if len(body) > self.max_response_bytes:
+            if response.status_code >= 400:
+                return None
+            raise ProviderResponseError(limit_error)
+        return body
 
     async def _download_image(self, url: str) -> GeneratedImage:
+        with task_step("下载成片") as step:
+            image = await self._download_image_bytes(url)
+            step.update({"格式": image.media_type, "字节数": len(image.data)})
+            return image
+
+    async def _download_image_bytes(self, url: str) -> GeneratedImage:
         current_url = url
         for redirect_count in range(DEFAULT_MAX_IMAGE_REDIRECTS + 1):
             expected_addresses = await _validate_remote_image_url(
@@ -710,27 +732,20 @@ class OpenAICompatibleProvider:
         if peer_address not in expected_addresses:
             raise ProviderImageDecodeError("provider image URL connected to an unexpected address")
 
-    async def _parse_response(self, response: httpx.Response) -> list[GeneratedImage]:
-        content_type = response.headers.get("content-type", "").lower()
-        try:
-            body = response.content
-        except httpx.ResponseNotRead:
-            body = await response.aread()
-        if len(body) > self.max_response_bytes:
-            raise ProviderResponseError("provider response exceeds configured size limit")
+    async def _parse_response(
+        self, body: bytes, content_type: str, payload: Any, json_error: ValueError | None,
+    ) -> list[GeneratedImage]:
         if content_type.startswith("image/"):
             if not body:
                 raise ProviderImageDecodeError("provider returned an empty image")
             return [GeneratedImage(data=body, media_type=content_type.split(";", 1)[0])]
-        try:
-            payload = response.json()
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        if json_error is not None:
             # A few compatible servers return a data URL or markdown directly.
             text = body.decode("utf-8", errors="replace").strip()
             parsed = await self._extract_from_string(text)
             if parsed:
                 return parsed
-            raise ProviderResponseError("provider returned invalid JSON/image data") from exc
+            raise ProviderResponseError("provider returned invalid JSON/image data") from json_error
         results = await self._extract_candidates(payload)
         if not results:
             raise ProviderResponseError("provider response did not contain an image")
@@ -931,7 +946,7 @@ class OpenAICompatibleProvider:
                 if selected_mode in {"images_api", "images_json"}:
                     if materialized_refs:
                         edit = self._images_edit_json if selected_mode == "images_json" else self._images_edit
-                        response = await edit(
+                        return await edit(
                             prompt,
                             materialized_refs,
                             model=selected_model,
@@ -945,7 +960,7 @@ class OpenAICompatibleProvider:
                             extra=extra,
                         )
                     else:
-                        response = await self._images_generate(
+                        return await self._images_generate(
                             prompt,
                             model=selected_model,
                             size=size,
@@ -958,7 +973,7 @@ class OpenAICompatibleProvider:
                             extra=extra,
                         )
                 else:
-                    response = await self._chat_generate(
+                    return await self._chat_generate(
                         prompt,
                         materialized_refs,
                         model=selected_model,
@@ -967,7 +982,6 @@ class OpenAICompatibleProvider:
                         n=n,
                         extra=extra,
                     )
-                return await self._parse_response(response)
             except ProviderError as exc:
                 if not exc.retryable or attempt >= retries:
                     raise
@@ -984,8 +998,9 @@ class OpenAICompatibleProvider:
                     exc.status_code if exc.status_code is not None else "-",
                     delay,
                 )
-                if delay > 0:
-                    await asyncio.sleep(delay)
+                with task_step("等待后重试生图", 重试次数=retry_number, 等待秒数=delay, 错误类别=exc.code):
+                    if delay > 0:
+                        await asyncio.sleep(delay)
 
         # The loop always returns or raises; keep a defensive error for static
         # analyzers if the retry bounds are changed in the future.
@@ -1023,7 +1038,7 @@ class OpenAICompatibleProvider:
         n: int,
         response_format: str | None,
         extra: Mapping[str, Any] | None,
-    ) -> httpx.Response:
+    ) -> list[GeneratedImage]:
         payload: dict[str, Any] = {"model": model, "prompt": prompt, "n": n}
         if size:
             payload["size"] = size
@@ -1042,7 +1057,7 @@ class OpenAICompatibleProvider:
             payload["response_format"] = response_format
         if extra:
             payload.update(dict(extra))
-        return await self._post_json(self.endpoint("images/generations"), payload)
+        return await self._post_image_request("images/generations", payload)
 
     async def _images_edit(
         self,
@@ -1058,11 +1073,11 @@ class OpenAICompatibleProvider:
         n: int,
         response_format: str | None,
         extra: Mapping[str, Any] | None,
-    ) -> httpx.Response:
+    ) -> list[GeneratedImage]:
         if not images:
             raise ProviderConfigError("at least one reference image is required for edits")
         files: list[tuple[str, tuple[str, bytes, str]]] = []
-        for index, image in enumerate(images):
+        for index, image in enumerate(images, start=1):
             data, media, _ = _coerce_input_bytes(image)
             extension = media.split("/", 1)[-1] if "/" in media else "jpeg"
             if extension == "jpg":
@@ -1085,7 +1100,7 @@ class OpenAICompatibleProvider:
             fields["response_format"] = response_format
         if extra:
             fields.update({key: _multipart_field_value(value) for key, value in extra.items()})
-        return await self._post_multipart(self.endpoint("images/edits"), data=fields, files=files)
+        return await self._post_image_request("images/edits", fields, files=files)
 
     async def _images_edit_json(
         self,
@@ -1101,7 +1116,7 @@ class OpenAICompatibleProvider:
         n: int,
         response_format: str | None,
         extra: Mapping[str, Any] | None,
-    ) -> httpx.Response:
+    ) -> list[GeneratedImage]:
         """POST ``/images/edits`` as JSON with data-URL reference images.
 
         Some compatible gateways (including Grok Imagine) reject OpenAI-style
@@ -1136,7 +1151,7 @@ class OpenAICompatibleProvider:
             payload["response_format"] = response_format
         if extra:
             payload.update(dict(extra))
-        return await self._post_json(self.endpoint("images/edits"), payload)
+        return await self._post_image_request("images/edits", payload)
 
     async def _chat_generate(
         self,
@@ -1148,7 +1163,7 @@ class OpenAICompatibleProvider:
         negative_prompt: str | None,
         n: int,
         extra: Mapping[str, Any] | None,
-    ) -> httpx.Response:
+    ) -> list[GeneratedImage]:
         text = prompt
         if negative_prompt:
             text = f"{text}\n\nNegative prompt: {negative_prompt}"
@@ -1175,7 +1190,7 @@ class OpenAICompatibleProvider:
         # image models and compatible gateways require an explicit image
         # output modality; callers can override it through ``extra``.
         payload.setdefault("modalities", ["text", "image"])
-        return await self._post_json(self.endpoint("chat/completions"), payload)
+        return await self._post_image_request("chat/completions", payload)
 
 
 # Public aliases keep the integration layer independent of the chosen class

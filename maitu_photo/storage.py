@@ -87,6 +87,31 @@ def _datetime(value: str | None) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+REFERENCE_DDL = """
+CREATE TABLE IF NOT EXISTS {table} (
+                    id TEXT PRIMARY KEY,
+                    category TEXT NOT NULL CHECK (category IN ('person', 'outfit', 'scene', 'other')),
+                    name TEXT NOT NULL,
+                    source_path TEXT NOT NULL,
+                    reference_path TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    tags_json TEXT NOT NULL DEFAULT '{{}}',
+                    manual_tags_json TEXT NOT NULL DEFAULT '{{}}',
+                    prompt_version TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL CHECK (
+                        status IN ('active', 'disabled', 'needs_review', 'deleted')
+                    ),
+                    source_task_id TEXT,
+                    selection_metadata_json TEXT NOT NULL DEFAULT '{{}}',
+                    use_count INTEGER NOT NULL DEFAULT 0 CHECK (use_count >= 0),
+                    last_used_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    deleted_at TEXT
+                );
+"""
+
+
 class SQLiteStorage:
     """Thread-safe storage backed by a single SQLite connection.
 
@@ -94,11 +119,13 @@ class SQLiteStorage:
     `BEGIN IMMEDIATE` transactions, and nested method calls use savepoints.
     """
 
-    SCHEMA_VERSION = 2
+    SCHEMA_VERSION = 4
 
     def __init__(self, database_path: Path | str) -> None:
         self.database_path = Path(database_path)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.database_path.exists():
+            self.database_path.touch(mode=0o600)
         self._lock = threading.RLock()
         self._transaction_depth = 0
         self._closed = False
@@ -130,42 +157,147 @@ class SQLiteStorage:
         with self._lock:
             # Reject newer databases before changing any persistent settings.
             self._schema_version()
+            self.database_path.chmod(0o600)
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(str(self.database_path) + suffix)
+                if sidecar.exists():
+                    sidecar.chmod(0o600)
             self._connection.execute("PRAGMA foreign_keys = ON")
             self._connection.execute("PRAGMA busy_timeout = 30000")
             self._connection.execute("PRAGMA synchronous = NORMAL")
             self._connection.execute("PRAGMA journal_mode = WAL")
-            with self.transaction() as connection:
-                # Re-read under the write lock in case another connection migrated.
-                version = self._schema_version()
-                if version == 0:
-                    self._create_base_schema(connection)
-                    connection.execute("PRAGMA user_version = 1")
-                    version = 1
-                if version == 1:
-                    connection.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS webui_requests (
-                            request_id TEXT PRIMARY KEY NOT NULL,
-                            parameter_hash TEXT NOT NULL,
-                            operation TEXT NOT NULL,
-                            state TEXT NOT NULL CHECK (
-                                state IN ('preparing', 'accepted', 'completed', 'failed')
-                            ),
-                            task_id TEXT,
-                            response_json TEXT,
-                            created_at TEXT NOT NULL,
-                            updated_at TEXT NOT NULL
+            # SQLite 在关闭外键动作的事务中更换类别约束，提交前检查引用关系。
+            self._connection.execute("PRAGMA foreign_keys = OFF")
+            try:
+                with self.transaction() as connection:
+                    # Re-read under the write lock in case another connection migrated.
+                    version = self._schema_version()
+                    if version == 0:
+                        self._create_base_schema(connection)
+                        connection.execute("PRAGMA user_version = 1")
+                        version = 1
+                    if version == 1:
+                        connection.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS webui_requests (
+                                request_id TEXT PRIMARY KEY NOT NULL,
+                                parameter_hash TEXT NOT NULL,
+                                operation TEXT NOT NULL,
+                                state TEXT NOT NULL CHECK (
+                                    state IN ('preparing', 'accepted', 'completed', 'failed')
+                                ),
+                                task_id TEXT,
+                                response_json TEXT,
+                                created_at TEXT NOT NULL,
+                                updated_at TEXT NOT NULL
+                            )
+                            """
                         )
-                        """
-                    )
-                    # No task FK: a receipt must outlive retained task metadata.
-                    connection.execute(
-                        """
-                        CREATE INDEX IF NOT EXISTS ix_webui_request_task
-                            ON webui_requests(task_id) WHERE task_id IS NOT NULL
-                        """
-                    )
-                    connection.execute("PRAGMA user_version = 2")
+                        # No task FK: a receipt must outlive retained task metadata.
+                        connection.execute(
+                            """
+                            CREATE INDEX IF NOT EXISTS ix_webui_request_task
+                                ON webui_requests(task_id) WHERE task_id IS NOT NULL
+                            """
+                        )
+                        connection.execute("PRAGMA user_version = 2")
+                        version = 2
+                    if version == 2:
+                        self._migrate_studio_schema(connection)
+                        connection.execute("PRAGMA user_version = 3")
+                        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                            raise StorageError("写真数据库的引用关系校验失败")
+                        version = 3
+                    if version == 3:
+                        connection.execute(
+                            """CREATE TABLE task_steps (
+                                id INTEGER PRIMARY KEY,
+                                task_id TEXT NOT NULL REFERENCES image_tasks(id) ON DELETE CASCADE,
+                                title TEXT NOT NULL,
+                                status TEXT NOT NULL,
+                                started_at TEXT NOT NULL,
+                                finished_at TEXT,
+                                input_json TEXT NOT NULL,
+                                output_json TEXT NOT NULL DEFAULT '{}'
+                            )"""
+                        )
+                        connection.execute("CREATE INDEX ix_task_steps_task ON task_steps(task_id, id)")
+                        connection.execute("PRAGMA user_version = 4")
+            finally:
+                self._connection.execute("PRAGMA foreign_keys = ON")
+
+    def _migrate_studio_schema(self, connection: sqlite3.Connection) -> None:
+        dependent_ddl = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE tbl_name = 'reference_assets' "
+            "AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+        ).fetchall()
+        connection.execute(REFERENCE_DDL.format(table="reference_assets_v3"))
+        connection.execute("INSERT INTO reference_assets_v3 SELECT * FROM reference_assets")
+        connection.execute("DROP TABLE reference_assets")
+        connection.execute("ALTER TABLE reference_assets_v3 RENAME TO reference_assets")
+        for row in dependent_ddl:
+            connection.execute(row[0])
+        self._create_base_schema(connection)
+        connection.execute(
+            """CREATE TABLE reference_embeddings (
+                asset_id TEXT NOT NULL REFERENCES reference_assets(id) ON DELETE CASCADE,
+                model_name TEXT NOT NULL,
+                document_hash TEXT NOT NULL,
+                vector_json TEXT NOT NULL,
+                PRIMARY KEY (asset_id, model_name)
+            )"""
+        )
+        connection.execute(
+            """CREATE INDEX ix_photo_by_message ON image_tasks(
+                   scope_key, json_extract(result_metadata_json, '$.platform_message_id')
+               ) WHERE status = 'sent' AND kind IN ('photo', 'scene_photo', 'image')"""
+        )
+        connection.execute(
+            """CREATE INDEX ix_recent_photo ON image_tasks(scope_key, user_id, sent_at DESC)
+               WHERE status = 'sent' AND kind IN ('photo', 'scene_photo', 'image')"""
+        )
+
+    def photo_for_message(self, scope_key: str, message_id: str) -> ImageTask | None:
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT * FROM image_tasks
+                   WHERE scope_key = ? AND status = 'sent' AND kind IN ('photo', 'scene_photo', 'image')
+                   AND json_extract(result_metadata_json, '$.platform_message_id') = ?
+                   ORDER BY sent_at DESC LIMIT 1""",
+                (scope_key, message_id),
+            ).fetchone()
+        return self._task_from_row(row) if row else None
+
+    def sent_photos(self, stream_id: str, since: datetime, before: datetime) -> list[ImageTask]:
+        with self._lock:
+            rows = self._connection.execute(
+                """SELECT * FROM image_tasks
+                   WHERE stream_id = ? AND status = 'sent'
+                   AND kind IN ('photo', 'scene_photo', 'image') AND sent_at BETWEEN ? AND ?
+                   AND COALESCE(json_extract(request_json, '$.delivery'), '') != 'none'
+                   AND COALESCE(json_extract(request_json, '$.origin'), '') NOT IN ('webui', 'startup')
+                   ORDER BY sent_at DESC, created_at DESC, id DESC""",
+                (stream_id, _timestamp(since), _timestamp(before)),
+            ).fetchall()
+        return [self._task_from_row(row) for row in rows]
+
+    def reference_vectors(self, model_name: str) -> dict[str, tuple[str, list[float]]]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT asset_id, document_hash, vector_json FROM reference_embeddings WHERE model_name = ?",
+                (model_name,),
+            ).fetchall()
+        return {row["asset_id"]: (row["document_hash"], json.loads(row["vector_json"])) for row in rows}
+
+    def put_reference_vectors(self, rows: list[tuple[str, str, str, list[float]]]) -> None:
+        with self.transaction() as connection:
+            connection.executemany(
+                """INSERT INTO reference_embeddings(asset_id, model_name, document_hash, vector_json)
+                   VALUES(?, ?, ?, ?)
+                   ON CONFLICT(asset_id, model_name) DO UPDATE SET
+                       document_hash = excluded.document_hash, vector_json = excluded.vector_json""",
+                [(asset_id, model, digest, json.dumps(vector)) for asset_id, model, digest, vector in rows],
+            )
 
     def _schema_version(self) -> int:
         version = self._connection.execute("PRAGMA user_version").fetchone()[0]
@@ -177,28 +309,8 @@ class SQLiteStorage:
 
     @staticmethod
     def _create_base_schema(connection: sqlite3.Connection) -> None:
-        schema = """
-                CREATE TABLE IF NOT EXISTS reference_assets (
-                    id TEXT PRIMARY KEY,
-                    category TEXT NOT NULL CHECK (category IN ('person', 'outfit', 'scene')),
-                    name TEXT NOT NULL,
-                    source_path TEXT NOT NULL,
-                    reference_path TEXT NOT NULL,
-                    sha256 TEXT NOT NULL,
-                    tags_json TEXT NOT NULL DEFAULT '{}',
-                    manual_tags_json TEXT NOT NULL DEFAULT '{}',
-                    prompt_version TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL CHECK (
-                        status IN ('active', 'disabled', 'needs_review', 'deleted')
-                    ),
-                    source_task_id TEXT,
-                    selection_metadata_json TEXT NOT NULL DEFAULT '{}',
-                    use_count INTEGER NOT NULL DEFAULT 0 CHECK (use_count >= 0),
-                    last_used_at TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    deleted_at TEXT
-                );
+        schema = f"""
+                {REFERENCE_DDL.format(table="reference_assets")}
 
                 CREATE UNIQUE INDEX IF NOT EXISTS ux_reference_category_hash
                     ON reference_assets(category, sha256)
@@ -223,9 +335,9 @@ class SQLiteStorage:
                     prompt_summary TEXT NOT NULL DEFAULT '',
                     prompt_hash TEXT NOT NULL DEFAULT '',
                     prompt_version TEXT NOT NULL DEFAULT '',
-                    request_json TEXT NOT NULL DEFAULT '{}',
+                    request_json TEXT NOT NULL DEFAULT '{{}}',
                     result_path TEXT,
-                    result_metadata_json TEXT NOT NULL DEFAULT '{}',
+                    result_metadata_json TEXT NOT NULL DEFAULT '{{}}',
                     error_message TEXT,
                     parent_task_id TEXT,
                     paid_request_started INTEGER NOT NULL DEFAULT 0,
@@ -249,7 +361,7 @@ class SQLiteStorage:
                     asset_id TEXT,
                     selection_source TEXT NOT NULL,
                     fallback_reason TEXT,
-                    selection_metadata_json TEXT NOT NULL DEFAULT '{}',
+                    selection_metadata_json TEXT NOT NULL DEFAULT '{{}}',
                     recorded_at TEXT NOT NULL,
                     PRIMARY KEY(task_id, role),
                     FOREIGN KEY(task_id) REFERENCES image_tasks(id) ON DELETE CASCADE,
@@ -265,7 +377,7 @@ class SQLiteStorage:
                     scene_id TEXT,
                     pinned_outfit_id TEXT,
                     pinned_scene_id TEXT,
-                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    metadata_json TEXT NOT NULL DEFAULT '{{}}',
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY(outfit_id) REFERENCES reference_assets(id) ON DELETE SET NULL,
                     FOREIGN KEY(scene_id) REFERENCES reference_assets(id) ON DELETE SET NULL,
@@ -654,7 +766,7 @@ class SQLiteStorage:
             )
 
     def reference_is_protected(self, asset_id: str) -> bool:
-        """Return whether an asset is held by an active task or continuity state."""
+        """查询活跃任务正在使用的参考图。"""
 
         with self._lock:
             self._ensure_open()
@@ -667,13 +779,13 @@ class SQLiteStorage:
                     WHERE ref.asset_id = ? AND task.status IN ('queued', 'running', 'generated')
                 )
                 OR EXISTS (
-                    SELECT 1 FROM group_continuity AS state
-                    WHERE state.outfit_id = ? OR state.scene_id = ?
-                       OR state.pinned_outfit_id = ? OR state.pinned_scene_id = ?
+                    SELECT 1 FROM image_tasks AS task,
+                        json_each(task.request_json, '$.fixed_reference_ids') AS asset
+                    WHERE task.status IN ('queued', 'running', 'generated') AND asset.value = ?
                 )
                 LIMIT 1
                 """,
-                (asset_id, asset_id, asset_id, asset_id, asset_id),
+                (asset_id, asset_id),
             ).fetchone()
         return row is not None
 
@@ -887,6 +999,16 @@ class SQLiteStorage:
         tasks = self.list_tasks(scope_key=scope_key, limit=1)
         return tasks[0] if tasks else None
 
+    def latest_photo(self, scope_key: str) -> ImageTask | None:
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT * FROM image_tasks
+                   WHERE scope_key = ? AND kind IN ('photo', 'scene_photo', 'image')
+                   ORDER BY created_at DESC, id ASC LIMIT 1""",
+                (scope_key,),
+            ).fetchone()
+        return self._task_from_row(row) if row else None
+
     def delete_task(self, task_id: str) -> bool:
         """Delete retained task metadata after its configured retention period."""
 
@@ -929,12 +1051,50 @@ class SQLiteStorage:
         task.paid_request_started = True
         return self.update_task(task)
 
-    def mark_task_planner_notified(self, task_id: str, *, notified_at: datetime | None = None) -> ImageTask:
-        task = self.get_task(task_id)
-        if task is None:
-            raise RecordNotFoundError(f"task not found: {task_id}")
-        task.planner_notified_at = notified_at or utc_now()
-        return self.update_task(task)
+    def start_task_step(self, task_id: str, title: str, inputs: dict[str, Any]) -> int:
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                "INSERT INTO task_steps(task_id, title, status, started_at, input_json) VALUES (?, ?, 'running', ?, ?)",
+                (task_id, title, _timestamp(utc_now()), _json_dump(inputs)),
+            )
+            assert cursor.lastrowid is not None
+            return cursor.lastrowid
+
+    def finish_task_step(self, step_id: int, status: str, outputs: dict[str, Any]) -> None:
+        with self.transaction() as connection:
+            connection.execute(
+                "UPDATE task_steps SET status = ?, finished_at = ?, output_json = ? WHERE id = ? AND status = 'running'",
+                (status, _timestamp(utc_now()), _json_dump(outputs), step_id),
+            )
+
+    def task_step_headers(self, task_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self.connection.execute(
+                """SELECT id, title, status, started_at, finished_at,
+                          json_extract(output_json, '$.model_usage') AS model_usage
+                   FROM task_steps WHERE task_id = ? ORDER BY id""",
+                (task_id,),
+            ).fetchall()
+        steps = []
+        for row in rows:
+            step = dict(row)
+            if usage := step.pop("model_usage"):
+                step["model_usage"] = json.loads(usage)
+            steps.append(step)
+        return steps
+
+    def task_step_content(self, task_id: str, step_id: int, section: str, offset: int) -> tuple[str, int | None]:
+        column = {"input": "input_json", "output": "output_json"}[section]
+        chunk_size = 24_000
+        with self._lock:
+            row = self.connection.execute(
+                f"SELECT substr({column}, ?, ?) AS chunk FROM task_steps WHERE task_id = ? AND id = ?",
+                (offset + 1, chunk_size + 1, task_id, step_id),
+            ).fetchone()
+        if row is None:
+            raise RecordNotFoundError("步骤不在此任务中")
+        chunk = row["chunk"]
+        return chunk[:chunk_size], offset + chunk_size if len(chunk) > chunk_size else None
 
     def recover_interrupted_tasks(self) -> tuple[list[str], list[str]]:
         """Recover pre-request tasks and quarantine ambiguous paid requests.
@@ -947,6 +1107,10 @@ class SQLiteStorage:
 
         now = utc_now()
         with self.transaction() as connection:
+            connection.execute(
+                "UPDATE task_steps SET status = 'interrupted', finished_at = ? WHERE status = 'running'",
+                (_timestamp(now),),
+            )
             requeued = [
                 row["id"]
                 for row in connection.execute(

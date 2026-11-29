@@ -1,4 +1,4 @@
-include _manifest.json webui.json README.md CHANGELOG.md LICENSE requirements.txt
+include _manifest.json webui.json README.md CHANGELOG.md LICENSE requirements.txt config.default.toml PLAN-1.0.0.md
 recursive-include webui *.html *.css *.js
 include scripts/build_webui.py
 include scripts/migrate_config_v040.py

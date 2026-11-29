@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image, PngImagePlugin
-from test_service import _config, _Context, _invocation, _png, _Provider, _scene_photo_llm_replies
+from test_service import _config, _Context, _invocation, _png, _Provider, _photo_llm_replies, _submit_photo
 
 from maitu_photo.compression import ImageTooLargeError, InvalidImageError, compress_image
 from maitu_photo.config import PhotoPluginConfig
@@ -185,12 +185,12 @@ async def test_shutdown_waits_for_image_thread_before_closing_storage(tmp_path: 
 async def test_send_retry_and_reopen_keep_policy_original_and_single_model_call(tmp_path: Path) -> None:
     config = _config()
     config.output.image_max_kb = 20
-    ctx = _Context(_scene_photo_llm_replies(), image_success=False)
+    ctx = _Context(_photo_llm_replies(), image_success=False)
     service = PhotoStudioService(ctx, config, tmp_path)
     original = _noise()
     provider = _Provider([original])
     service._provider = provider
-    task = service.submit_scene_photo(_invocation(), description="test scene", use_scene_reference=False)
+    task = await _submit_photo(service, _invocation(), description="test scene")
     config.output.image_max_kb = 5000
     await service._handle_task(service.storage.claim_next_task())
     failed = service.storage.get_task(task.id)
@@ -225,11 +225,11 @@ async def test_send_retry_and_reopen_keep_policy_original_and_single_model_call(
 async def test_compression_failure_retains_generated_result_without_sending_or_regenerating(tmp_path: Path) -> None:
     config = _config()
     config.output.image_max_kb = 1 / 1024
-    ctx = _Context(_scene_photo_llm_replies())
+    ctx = _Context(_photo_llm_replies())
     service = PhotoStudioService(ctx, config, tmp_path)
     provider = _Provider([_png("red")])
     service._provider = provider
-    task = service.submit_scene_photo(_invocation(), description="test", use_scene_reference=False)
+    task = await _submit_photo(service, _invocation(), description="test")
     await service._handle_task(service.storage.claim_next_task())
     assert service.storage.get_task(task.id).status == TaskStatus.FAILED
     assert service.storage.get_task(task.id).result_path.is_file()

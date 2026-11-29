@@ -19,10 +19,11 @@ if __package__:
         parse_admin_command,
         parse_tags,
     )
-    from .maitu_photo.config import PhotoPluginConfig, ToolDescriptionSection
+    from .maitu_photo.config import PhotoPluginConfig, PromptSection
     from .maitu_photo.gallery_management import GalleryManagement
     from .maitu_photo.logging_utils import diagnostic_error, redact_text
     from .maitu_photo.models import AssetStatus, ReferenceAsset, ReferenceCategory, TaskStatus
+    from .maitu_photo.planner import PlannerToolResults
     from .maitu_photo.runtime import (
         InvocationContext,
         InvocationError,
@@ -33,6 +34,7 @@ if __package__:
         API,
         CONFIG_RELOAD_SCOPE_SELF,
         Command,
+        HookHandler,
         MaiBotPlugin,
         Tool,
         ToolParameterInfo,
@@ -48,10 +50,11 @@ else:  # direct local import used by unit tests
         parse_admin_command,
         parse_tags,
     )
-    from maitu_photo.config import PhotoPluginConfig, ToolDescriptionSection
+    from maitu_photo.config import PhotoPluginConfig, PromptSection
     from maitu_photo.gallery_management import GalleryManagement
     from maitu_photo.logging_utils import diagnostic_error, redact_text
     from maitu_photo.models import AssetStatus, ReferenceAsset, ReferenceCategory, TaskStatus
+    from maitu_photo.planner import PlannerToolResults
     from maitu_photo.runtime import (
         InvocationContext,
         InvocationError,
@@ -62,6 +65,7 @@ else:  # direct local import used by unit tests
         API,
         CONFIG_RELOAD_SCOPE_SELF,
         Command,
+        HookHandler,
         MaiBotPlugin,
         Tool,
         ToolParameterInfo,
@@ -72,12 +76,16 @@ else:  # direct local import used by unit tests
 
 
 PLUGIN_ID = "maitu.photo-studio"
+_PROMPT_DEFAULTS = PromptSection()
+_PHOTO_PARAMS = _PROMPT_DEFAULTS.generate_photo_tool.parameters
+_STATUS_PARAMS = _PROMPT_DEFAULTS.task_status_tool.parameters
 
 
 _REFERENCE_CATEGORY_LABELS = {
     ReferenceCategory.PERSON: "人物参考图",
     ReferenceCategory.OUTFIT: "服装参考图",
     ReferenceCategory.SCENE: "场景参考图",
+    ReferenceCategory.OTHER: "其他参考图",
 }
 _ASSET_STATUS_LABELS = {
     "active": "已启用，可用于生图",
@@ -86,6 +94,10 @@ _ASSET_STATUS_LABELS = {
     "deleted": "已删除",
 }
 _REFERENCE_TAG_LABELS = {
+    ReferenceCategory.OTHER: {
+        "type": "物品类型", "appearance_summary": "外观描述", "uses": "用途", "styles": "风格",
+        "confidence": "标签置信度",
+    },
     ReferenceCategory.PERSON: {
         "appearance_summary": "外貌摘要",
         "confidence": "标签置信度",
@@ -130,13 +142,14 @@ _REFERENCE_VALUE_LABELS = {
 
 
 class MaiTuPhotoPlugin(MaiBotPlugin):
-    """真实照片生成、参考图库和连续性管理。"""
+    """聊天照片生成和参考图库。"""
 
     config_model = PhotoPluginConfig
 
     def __init__(self) -> None:
         super().__init__()
         self._service: PhotoStudioService | None = None
+        self._tool_results = PlannerToolResults()
         self._webui: PhotoWebUI | None = None
         self._webui_lock = asyncio.Lock()
         self._confirmations: dict[str, tuple[float, str, str, str]] = {}
@@ -151,6 +164,7 @@ class MaiTuPhotoPlugin(MaiBotPlugin):
     async def on_unload(self) -> None:
         async with self._webui_lock:
             self._webui = None
+            self._tool_results = PlannerToolResults()
             if self._service is not None:
                 await self._service.close()
                 self._service = None
@@ -166,6 +180,7 @@ class MaiTuPhotoPlugin(MaiBotPlugin):
             return
         async with self._webui_lock:
             self._webui = None
+            self._tool_results = PlannerToolResults()
             if self._service is not None:
                 await self._service.close()
             self._service = PhotoStudioService(self.ctx, self.config, self.ctx.paths.data_dir)
@@ -184,26 +199,26 @@ class MaiTuPhotoPlugin(MaiBotPlugin):
             config = self.config
         except RuntimeError:
             config = PhotoPluginConfig()
-        # MaiBot's ToolExecutionContext currently supplies the stream routing
-        # fields to a plugin, but not an unforgeable caller identity.  Keep the
-        # gallery mutator available to the explicit /maitu command only; an
-        # LLM-produced tool call must never be able to authorize itself by
-        # supplying ``user_id``/``platform`` fields.
-        components = [component for component in components if component.get("name") != "manage_reference_gallery"]
-        sections = {
-            "generate_scene_photo": config.prompts.generate_scene_photo_tool,
+        tool_text = {
             "generate_photo": config.prompts.generate_photo_tool,
-            "manage_reference_gallery": config.prompts.gallery_tool,
-            "get_image_task_status": config.prompts.status_tool,
+            "get_image_task_status": config.prompts.task_status_tool,
         }
         for component in components:
             metadata = component.get("metadata")
             if not isinstance(metadata, dict):
                 continue
             name = str(component.get("name") or "")
-            section = sections.get(name)
-            if section is not None:
-                self._patch_tool_metadata(metadata, section)
+            if name in tool_text:
+                text = tool_text[name]
+                metadata.update(
+                    description=f"{text.brief}\n{text.detailed}".strip(),
+                    brief_description=text.brief,
+                    detailed_description=text.detailed,
+                )
+                metadata["parameters"] = [
+                    {**parameter, "description": text.parameters.get(parameter["name"], parameter["description"])}
+                    for parameter in metadata["parameters"]
+                ]
             if str(component.get("type") or "").casefold() == "tool":
                 self._harden_tool_metadata(metadata)
             if name == "maitu_admin":
@@ -211,29 +226,6 @@ class MaiTuPhotoPlugin(MaiBotPlugin):
                 metadata["command_pattern"] = rf"^{re.escape(prefix)}(?:\s+.*)?$"
                 metadata["description"] = f"{prefix} 麦麦写真插件管理员命令"
         return components
-
-    @staticmethod
-    def _patch_tool_metadata(metadata: dict[str, Any], section: ToolDescriptionSection) -> None:
-        if section.brief.strip():
-            metadata["description"] = section.brief.strip()
-            metadata["brief_description"] = section.brief.strip()
-        if section.detailed.strip():
-            metadata["detailed_description"] = section.detailed.strip()
-        parameters = metadata.get("parameters")
-        if isinstance(parameters, list):
-            for parameter in parameters:
-                if not isinstance(parameter, dict):
-                    continue
-                name = str(parameter.get("name") or "")
-                if name in section.parameters:
-                    parameter["description"] = section.parameters[name]
-        raw = metadata.get("parameters_raw")
-        if isinstance(raw, dict):
-            properties = raw.get("properties") if isinstance(raw.get("properties"), dict) else raw
-            for name, description in section.parameters.items():
-                schema = properties.get(name) if isinstance(properties, dict) else None
-                if isinstance(schema, dict):
-                    schema["description"] = description
 
     @staticmethod
     def _harden_tool_metadata(metadata: dict[str, Any]) -> None:
@@ -296,212 +288,37 @@ class MaiTuPhotoPlugin(MaiBotPlugin):
             raw_schema["required"] = required
         metadata["parameters_raw"] = raw_schema
 
-    @Tool(
-        "generate_scene_photo",
-        brief_description="生成不含 bot 本人的手机真实环境照片",
-        detailed_description=(
-            "当需要发送不含 bot 本人的真实手机照片时使用。可按需使用场景参考，不使用人物和服装参考。"
-            "请提供完整拍摄需求；工具立即返回任务 ID。"
-        ),
-        parameters=[
-            ToolParameterInfo(
-                "description",
-                ToolParamType.STRING,
-                "完整拍摄需求，画面不得出现 bot 本人",
-                required=True,
-            ),
-            ToolParameterInfo("scene_hint", ToolParamType.STRING, "场景/地点提示", required=False, default=""),
-            ToolParameterInfo("scene_id", ToolParamType.STRING, "场景参考 ID", required=False, default=""),
-            ToolParameterInfo("use_scene_reference", ToolParamType.BOOLEAN, "是否使用场景参考", required=False),
-            ToolParameterInfo(
-                "force_new_scene", ToolParamType.BOOLEAN, "强制重新选择场景", required=False, default=False
-            ),
-            ToolParameterInfo("size", ToolParamType.STRING, "图片尺寸", required=False, default=""),
-            ToolParameterInfo("model_id", ToolParamType.STRING, "模型覆盖", required=False, default=""),
-        ],
-    )
-    async def handle_generate_scene_photo(
-        self,
-        description: str,
-        scene_hint: str = "",
-        scene_id: str = "",
-        use_scene_reference: bool | None = None,
-        force_new_scene: bool = False,
-        size: str = "",
-        model_id: str = "",
-        **kwargs: Any,
-    ) -> dict[str, Any]:
-        try:
-            self._require_enabled()
-            invocation = invocation_context(kwargs)
-            task = self.service.submit_scene_photo(
-                invocation,
-                description=description,
-                scene_hint=scene_hint,
-                scene_id=scene_id,
-                use_scene_reference=use_scene_reference,
-                force_new_scene=force_new_scene,
-                size=size,
-                model_id=model_id,
-            )
-            return {"success": True, "task_id": task.id, "status": task.status.value}
-        except Exception as exc:
-            return self._tool_error(exc)
+    @HookHandler("maisaka.planner.before_request", name="photo_tool_results")
+    async def capture_photo_tool_results(self, **payload: Any) -> dict[str, Any]:
+        if self.config.plugin.enabled and self.config.studio.include_tool_results:
+            self._tool_results.capture(payload)
+        return {"action": "continue"}
 
     @Tool(
         "generate_photo",
-        brief_description="生成 bot 本人出镜的手机真实生活照片",
-        detailed_description=(
-            "当需要发送 bot 本人出现在画面中的真实手机照片时使用。"
-            "默认要求可用人物参考板；关闭严格要求后，缺失时自动注入 MaiBot 人格设定作为文字人物描述。"
-            "请提供完整拍摄需求；工具立即返回任务 ID。"
-        ),
-        parameters=[
-            ToolParameterInfo("description", ToolParamType.STRING, "完整拍摄需求", required=True),
-            ToolParameterInfo("outfit_hint", ToolParamType.STRING, "服装提示", required=False, default=""),
-            ToolParameterInfo("scene_hint", ToolParamType.STRING, "场景提示", required=False, default=""),
-            ToolParameterInfo("accessory_hint", ToolParamType.STRING, "配饰提示", required=False, default=""),
-            ToolParameterInfo("outfit_id", ToolParamType.STRING, "服装参考 ID", required=False, default=""),
-            ToolParameterInfo("scene_id", ToolParamType.STRING, "场景参考 ID", required=False, default=""),
-            ToolParameterInfo(
-                "use_person_reference",
-                ToolParamType.BOOLEAN,
-                "是否尝试使用人物参考；默认严格模式下传 false 或缺失参考图会拒绝，关闭严格模式后才回退到人格文字描述",
-                required=False,
-            ),
-            ToolParameterInfo("use_outfit_reference", ToolParamType.BOOLEAN, "使用服装参考", required=False),
-            ToolParameterInfo("use_scene_reference", ToolParamType.BOOLEAN, "使用场景参考", required=False),
-            ToolParameterInfo("force_new_outfit", ToolParamType.BOOLEAN, "强制新服装", required=False, default=False),
-            ToolParameterInfo("force_new_scene", ToolParamType.BOOLEAN, "强制新场景", required=False, default=False),
-            ToolParameterInfo("size", ToolParamType.STRING, "图片尺寸", required=False, default=""),
-            ToolParameterInfo("model_id", ToolParamType.STRING, "模型覆盖", required=False, default=""),
-        ],
+        brief_description=_PROMPT_DEFAULTS.generate_photo_tool.brief,
+        detailed_description=_PROMPT_DEFAULTS.generate_photo_tool.detailed,
+        parameters=[ToolParameterInfo("description", ToolParamType.STRING, _PHOTO_PARAMS["description"])],
     )
-    async def handle_generate_photo(
-        self,
-        description: str,
-        outfit_hint: str = "",
-        scene_hint: str = "",
-        accessory_hint: str = "",
-        outfit_id: str = "",
-        scene_id: str = "",
-        use_person_reference: bool | None = None,
-        use_outfit_reference: bool | None = None,
-        use_scene_reference: bool | None = None,
-        force_new_outfit: bool = False,
-        force_new_scene: bool = False,
-        size: str = "",
-        model_id: str = "",
-        **kwargs: Any,
-    ) -> dict[str, Any]:
+    async def handle_generate_photo(self, description: str, **kwargs: Any) -> dict[str, Any]:
         try:
             self._require_enabled()
             invocation = invocation_context(kwargs)
-            task = self.service.submit_photo(
-                invocation,
-                description=description,
-                outfit_hint=outfit_hint,
-                scene_hint=scene_hint,
-                accessory_hint=accessory_hint,
-                outfit_id=outfit_id,
-                scene_id=scene_id,
-                use_person_reference=use_person_reference,
-                use_outfit_reference=use_outfit_reference,
-                use_scene_reference=use_scene_reference,
-                force_new_outfit=force_new_outfit,
-                force_new_scene=force_new_scene,
-                size=size,
-                model_id=model_id,
+            task = await self.service.submit_photo(
+                invocation, description=description,
+                tool_results=self._tool_results.for_stream(invocation.stream_id),
             )
             return {"success": True, "task_id": task.id, "status": task.status.value}
-        except Exception as exc:
-            return self._tool_error(exc)
-
-    @Tool(
-        "manage_reference_gallery",
-        brief_description="管理员维护参考图库",
-        detailed_description="仅管理员可用；耗时操作进入后台队列。",
-        parameters=[
-            ToolParameterInfo(
-                "operation",
-                ToolParamType.STRING,
-                "操作",
-                required=True,
-                enum_values=[
-                    "list",
-                    "show",
-                    "extract",
-                    "import",
-                    "edit",
-                    "retag",
-                    "regenerate",
-                    "replace",
-                    "enable",
-                    "disable",
-                    "delete",
-                ],
-            ),
-            ToolParameterInfo("category", ToolParamType.STRING, "分类", required=False, default=""),
-            ToolParameterInfo("asset_id", ToolParamType.STRING, "参考图 ID", required=False, default=""),
-            ToolParameterInfo("name", ToolParamType.STRING, "名称", required=False, default=""),
-            ToolParameterInfo(
-                "tags",
-                ToolParamType.OBJECT,
-                "人工标签",
-                required=False,
-                properties={},
-                additional_properties=True,
-            ),
-            ToolParameterInfo(
-                "source_message_id",
-                ToolParamType.STRING,
-                "通常留空；优先使用当前消息、引用消息或本聊天最近一张单图",
-                required=False,
-                default="",
-            ),
-            ToolParameterInfo("confirm_token", ToolParamType.STRING, "确认令牌", required=False, default=""),
-        ],
-    )
-    async def handle_manage_reference_gallery(
-        self,
-        operation: str,
-        category: str = "",
-        asset_id: str = "",
-        name: str = "",
-        tags: dict[str, Any] | None = None,
-        source_message_id: str = "",
-        confirm_token: str = "",
-        **kwargs: Any,
-    ) -> dict[str, Any]:
-        try:
-            # This handler is retained for old direct callers, but the
-            # component is intentionally not exposed as an LLM Tool.  A
-            # genuine command invocation includes the host message payload;
-            # a tool RPC does not and cannot authenticate its caller here.
-            if not isinstance(kwargs.get("message"), Mapping):
-                raise PermissionError("图库管理请由管理员使用 /maitu 命令")
-            invocation = invocation_context(kwargs)
-            self._require_admin(invocation)
-            return await self._manage_reference(
-                invocation,
-                operation=operation,
-                category=category,
-                asset_id=asset_id,
-                name=name,
-                tags=tags or {},
-                source_message_id=source_message_id,
-                confirm_token=confirm_token,
-            )
         except Exception as exc:
             return self._tool_error(exc)
 
     @Tool(
         "get_image_task_status",
-        brief_description="查询当前聊天的图片任务状态",
-        detailed_description="默认返回当前聊天最近任务，可选附带生成图片。",
+        brief_description=_PROMPT_DEFAULTS.task_status_tool.brief,
+        detailed_description=_PROMPT_DEFAULTS.task_status_tool.detailed,
         parameters=[
-            ToolParameterInfo("task_id", ToolParamType.STRING, "任务 ID", required=False, default=""),
-            ToolParameterInfo("include_image", ToolParamType.BOOLEAN, "附带图片", required=False, default=False),
+            ToolParameterInfo("task_id", ToolParamType.STRING, _STATUS_PARAMS["task_id"], required=False, default=""),
+            ToolParameterInfo("include_image", ToolParamType.BOOLEAN, _STATUS_PARAMS["include_image"], required=False, default=False),
         ],
     )
     async def handle_get_image_task_status(
@@ -852,37 +669,13 @@ class MaiTuPhotoPlugin(MaiBotPlugin):
         raise CommandParseError("未知参考操作")
 
     def _continuity_command(self, command: AdminCommand, invocation: InvocationContext) -> str:
-        manager = self.service.continuity
-        if command.action == "show":
-            state = manager.get(invocation.scope_key)
-            if state is None:
-                return "当前聊天没有连续性记录。"
-            return json.dumps(
-                {
-                    "scope_key": state.scope_key,
-                    "local_date": state.local_date,
-                    "scene_signature": state.scene_signature,
-                    "outfit_id": state.outfit_id,
-                    "scene_id": state.scene_id,
-                    "pinned_outfit_id": state.pinned_outfit_id,
-                    "pinned_scene_id": state.pinned_scene_id,
-                    "last_photo_at": state.last_photo_at.isoformat(),
-                },
-                ensure_ascii=False,
-            )
-        if command.action == "reset":
-            removed = manager.reset(invocation.scope_key, preserve_pins=False)
-            return "连续性记录已重置。" if removed else "当前聊天没有连续性记录。"
-        if command.action == "pin":
-            if len(command.args) < 2:
-                raise CommandParseError("用法：连续 固定 服装|场景 <参考图ID>")
-            manager.pin(invocation.scope_key, command.args[0], command.args[1])
-            return f"已固定 {command.args[0]} 参考图 {command.args[1]}。"
-        if command.action == "unpin":
-            category = command.args[0] if command.args else None
-            manager.unpin(invocation.scope_key, category)
-            return "已取消固定参考图。"
-        raise CommandParseError("连续 支持 查看/重置/固定/取消固定")
+        if command.action != "show":
+            raise CommandParseError("续拍请回复一张成片，或提供成片任务 ID。")
+        tasks = self.service.storage.list_tasks(scope_key=invocation.scope_key, limit=50)
+        photos = [task for task in tasks if task.kind in {"photo", "scene_photo", "image"} and task.status == TaskStatus.SENT]
+        if not photos:
+            return "当前聊天暂无成片。"
+        return "\n".join(f"{task.id}  {task.prompt_summary}" for task in photos[:8])
 
     def _task_command(self, command: AdminCommand, invocation: InvocationContext) -> str:
         if command.action == "list":

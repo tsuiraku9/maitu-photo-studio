@@ -38,6 +38,10 @@ class ReferenceCategory(StrEnum):
     PERSON = "person"
     OUTFIT = "outfit"
     SCENE = "scene"
+    OTHER = "other"
+
+
+BACKFILL_CATEGORIES = (ReferenceCategory.OUTFIT, ReferenceCategory.SCENE)
 
 
 _SCENE_GENERATION_TAG_FIELDS = frozenset({"light", "lighting", "time_of_day"})

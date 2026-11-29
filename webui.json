@@ -4,7 +4,7 @@
   "workspace_title": "麦麦写真",
   "pages": [
     {
-      "id": "gallery", "title": "麦麦写真", "description": "参考图库与全部持久任务，在页内切换查看。",
+      "id": "gallery", "title": "麦麦写真", "description": "参考图库、写真任务与生图过程。",
       "placement": "sidebar", "icon": "puzzle", "mode": "custom", "entry": "webui/gallery.html", "layout": "document",
       "queries": {
         "gallery": {
@@ -12,7 +12,7 @@
           "parameters": {
             "operation": {"type": "string", "choices": ["list", "detail", "images", "settings"]},
             "args": {"type": "object", "properties": {
-              "category": {"type": "string", "choices": ["", "person", "outfit", "scene"]},
+              "category": {"type": "string", "choices": ["", "person", "outfit", "scene", "other"]},
               "status": {"type": "string", "choices": ["", "active", "disabled", "needs_review"]},
               "search": {"type": "string", "max_length": 4000},
               "offset": {"type": "integer", "minimum": 0},
@@ -26,14 +26,16 @@
         "tasks": {
           "api": "webui_task_query", "version": "1",
           "parameters": {
-            "operation": {"type": "string", "choices": ["list", "detail", "receipt", "image"]},
+            "operation": {"type": "string", "choices": ["list", "detail", "receipt", "image", "step"]},
             "args": {"type": "object", "properties": {
               "status": {"type": "string", "choices": ["", "queued", "running", "generated", "completed", "sent", "failed", "cancelled"]},
               "origin": {"type": "string", "choices": ["", "webui", "qq", "automatic", "startup", "unknown"]},
               "kind": {"type": "string", "choices": ["", "photo", "scene_photo", "image", "reference", "notification_retry"]},
               "created_after": {"type": "string", "max_length": 64}, "created_before": {"type": "string", "max_length": 64},
               "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 24},
-              "task_id": {"type": "string", "max_length": 128}, "request_id": {"type": "string", "max_length": 128}
+              "task_id": {"type": "string", "max_length": 128}, "request_id": {"type": "string", "max_length": 128},
+              "step_id": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+              "section": {"type": "string", "choices": ["input", "output"]}
             }}
           }
         }
@@ -51,6 +53,7 @@
                 "appearance_summary": {"type": "string", "max_length": 4000}, "confidence": {"type": "number", "minimum": 0, "maximum": 1},
                 "type": {"type": "string", "max_length": 4000},
                 "wearing_scenes": {"type": "array", "max_items": 100, "items": {"type": "string", "max_length": 4000}},
+                "uses": {"type": "array", "max_items": 100, "items": {"type": "string", "max_length": 4000}},
                 "seasons": {"type": "array", "max_items": 100, "items": {"type": "string", "max_length": 4000}},
                 "styles": {"type": "array", "max_items": 100, "items": {"type": "string", "max_length": 4000}},
                 "room_type": {"type": "string", "max_length": 4000}, "privacy_eligible": {"type": "boolean"}, "scene_signature": {"type": "string", "max_length": 4000}
@@ -63,7 +66,7 @@
               "asset_ids": {"type": "array", "max_items": 6, "items": {"type": "string", "max_length": 128}},
               "variant": {"type": "string", "choices": ["thumbnail", "source", "reference"]},
               "operation": {"type": "string", "choices": ["import", "extract", "replace", "retag", "regenerate", "generate_person"]},
-              "category": {"type": "string", "choices": ["person", "outfit", "scene"]},
+              "category": {"type": "string", "choices": ["person", "outfit", "scene", "other"]},
               "stage_id": {"type": "string", "max_length": 128}, "batch_id": {"type": "string", "max_length": 128},
               "person_version": {"type": "string", "max_length": 400}, "appearance_hint": {"type": "string", "max_length": 4000},
               "task_id": {"type": "string", "max_length": 128},
@@ -71,7 +74,7 @@
               "target_request_id": {"type": "string", "max_length": 128},
               "params": {"type": "object", "properties": {
                 "operation": {"type": "string", "choices": ["import", "extract", "replace", "retag", "regenerate", "generate_person"]},
-                "category": {"type": "string", "choices": ["person", "outfit", "scene"]},
+                "category": {"type": "string", "choices": ["person", "outfit", "scene", "other"]},
                 "name": {"type": "string", "max_length": 200}, "asset_id": {"type": "string", "max_length": 128},
                 "stage_id": {"type": "string", "max_length": 128}, "batch_id": {"type": "string", "max_length": 128},
                 "expected_version": {"type": "string", "max_length": 200}, "person_version": {"type": "string", "max_length": 400},
@@ -83,7 +86,7 @@
                 "items": {"type": "array", "max_items": 20, "items": {"type": "object", "properties": {
                   "request_id": {"type": "string", "required": true, "max_length": 128},
                   "operation": {"type": "string", "required": true, "choices": ["import", "extract", "replace", "retag", "regenerate", "generate_person"]},
-                  "category": {"type": "string", "choices": ["person", "outfit", "scene"]},
+                  "category": {"type": "string", "choices": ["person", "outfit", "scene", "other"]},
                   "name": {"type": "string", "max_length": 200}, "asset_id": {"type": "string", "max_length": 128},
                   "stage_id": {"type": "string", "max_length": 128}, "batch_id": {"type": "string", "max_length": 128},
                   "expected_version": {"type": "string", "max_length": 200}, "person_version": {"type": "string", "max_length": 400},
