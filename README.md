@@ -23,7 +23,7 @@
 | 参考图提取与审核 | `extract_person`、`extract_outfit`、`extract_scene`、`extract_other`、`generate_person_from_personality`、各 `tag_*` | 设定参考板的视角、需要保留的细节和标签要求。 |
 | 自动补库 | `backfill_inspection`、`backfill_comparison`、`backfill_extraction`、`backfill_verification` | 调整识别素材、比对已有图库、提取和结果核验的要求。 |
 
-`planning_input` 可用 `{description}`、`{style}` 和 `{reference_brief}`，分别表示拍摄意图、默认风格和选图资料。`planning_candidate` 可用 `{category}`、`{id}` 和 `{description}`，填写候选分类、编号和描述。编辑其它模板时，以 [默认配置](config.default.toml) 中的字段和占位符为准。标签模板用 `{{` 和 `}}` 表示 JSON 对象的大括号。
+`planning_input` 可用 `{description}`、`{style}` 和 `{reference_brief}`，分别表示拍摄意图、默认风格和选图资料。`planning_candidate` 可用 `{category}`、`{id}` 和 `{description}`，填写候选分类、编号和描述。其余模板的字段和占位符可在 Runner 生成的 `config.toml` 中查看。标签模板用 `{{` 和 `}}` 表示 JSON 对象的大括号。
 
 ## 核心能力
 
@@ -80,15 +80,14 @@
    MaiBot/plugins/maitu-photo-studio/
      _manifest.json
      plugin.py
-     config.default.toml
      requirements.txt
      maitu_photo/
      webui.json
      webui/gallery.html
    ```
 
-2. 在插件目录以 `config.default.toml` 为模板创建 `config.toml`，配置图像服务和 MaiBot 模型任务。把配置文件留在部署环境中。
-3. 按部署环境的插件依赖管理方式安装 `requirements.txt`，加载插件，在 MaiBot 侧栏打开「麦麦写真」。
+2. 按部署环境的插件依赖管理方式安装 `requirements.txt`，在 MaiBot 中加载插件。Runner 首次加载时根据配置模型生成插件目录下的 `config.toml`。
+3. 在 `config.toml` 中配置图像服务和 MaiBot 模型任务。在 MaiBot 侧栏打开「麦麦写真」。
 
 ## 从 v0.4.1 升级
 
@@ -100,7 +99,7 @@
 | 服装与场景容量 | `max_outfit_references`、`max_scene_references` 从 `[references]` 移至 `[studio]`。新版默认各 50，范围为 1 到 2000。 |
 | 候选图数量 | `[model_tasks]` 的 `selection_candidate_limit_per_category` 改为 `[studio]` 的 `candidates_per_category`，范围为 1 到 5，默认 3。 |
 | 检索和自动补库 | `[studio]` 默认使用嵌入检索，服装和场景自动补库默认关闭。选择 `tags` 可使用标签匹配。 |
-| 自定义拍摄提示词 | 视觉策划、工具说明和补库指令采用新版模板。在 `[prompts]` 按对应环节填入自己的要求。 |
+| 自定义拍摄提示词 | 视觉策划、工具说明和补库指令采用新版默认值。在 `config.toml` 的 `[prompts]` 按对应环节填入自己的要求。 |
 | 供应商额外参数 | `[openai.generation_extra_params]` 和 `[openai.reference_extra_params]` 恢复为空表。曾填写额外参数时，按备份填回对应表。 |
 
 升级后对照备份核对移至 `[studio]` 的值。要调整服装和场景自动补库，分别设置 `auto_backfill_outfit` 和 `auto_backfill_scene`。

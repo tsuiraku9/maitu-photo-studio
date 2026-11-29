@@ -1,5 +1,6 @@
 # MaiBot runtime and plugin-local state
 config.toml
+config_back/
 data/
 logs/
 .dev/

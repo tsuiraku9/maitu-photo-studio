@@ -13,7 +13,6 @@ import base64
 import hashlib
 import json
 import logging
-import tomllib
 
 from PIL import Image
 import httpx
@@ -78,10 +77,6 @@ class PlannerTest(TestCase):
         self.assertEqual([(result.text, result.image_ids) for result in store.for_stream("another-chat")], [("乙", ())])
         self.assertEqual(store.for_stream("outside"), ())
         self.assertEqual(store.for_stream("focus:group"), ())
-
-    def test_default_toml_matches_config_model(self):
-        with Path("config.default.toml").open("rb") as config:
-            self.assertEqual(PhotoPluginConfig.model_validate(tomllib.load(config)), PhotoPluginConfig())
 
 
 class PhotoTest(IsolatedAsyncioTestCase):

@@ -27,9 +27,8 @@ py-modules = ["plugin"]
 include = ["maitu_photo*"]
 
 [tool.setuptools.data-files]
-"." = ["_manifest.json", "webui.json", "README.md", "requirements.txt", "config.default.toml", "PLAN-1.0.0.md"]
+"." = ["_manifest.json", "webui.json", "README.md", "requirements.txt"]
 "webui" = ["webui/gallery.html"]
-"scripts" = ["scripts/migrate_config_v040.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,4 +1,4 @@
-"""合成图片和假投递验证压缩、配置迁移、恢复与计费边界。"""
+"""合成图片和假投递验证压缩、配置校验、恢复与计费边界。"""
 
 from __future__ import annotations
 
@@ -6,9 +6,7 @@ import asyncio
 import base64
 import io
 import random
-import stat
 import threading
-import tomllib
 from datetime import timedelta
 from pathlib import Path
 
@@ -22,7 +20,6 @@ from maitu_photo.delivery import delivery_policy, prepare_delivery_image
 from maitu_photo.models import ImageTask, TaskStatus, utc_now
 from maitu_photo.service import PhotoStudioService
 from maitu_photo.sizes import kb_to_bytes
-from scripts.migrate_config_v040 import migrate_file, migrate_text
 
 
 def _noise() -> bytes:
@@ -52,41 +49,6 @@ def test_kb_defaults_preserve_byte_limits_and_single_delivery_setting() -> None:
         hasattr(config.output, key)
         for key in ("image_compression_enabled", "image_max_edge", "image_min_quality", "image_max_quality")
     )
-
-
-def test_migration_preserves_other_values_comments_and_is_idempotent(tmp_path: Path) -> None:
-    original = (
-        '# 保留注释\n[plugin]\nconfig_version = "1.8.0"\n[openai]\napi_key = "fake-only"\n'
-        "max_response_bytes = 33554432 # 下载\n[references]\nmax_bytes = 123457 # 图片\n"
-    )
-    path = tmp_path / "config.toml"
-    path.write_text(original)
-    assert len(migrate_file(path)) == 2
-    assert path.read_text() == original
-    assert len(migrate_file(path, apply=True)) == 2
-    updated = tomllib.loads(path.read_text())
-    assert updated["openai"]["max_response_kb"] == 32768
-    assert updated["references"]["max_kb"] * 1024 == 123457
-    assert updated["openai"]["api_key"] == "fake-only"
-    assert "# 保留注释" in path.read_text() and "# 图片" in path.read_text()
-    backups = list((tmp_path / "config_back").iterdir())
-    assert len(backups) == 1 and backups[0].read_text() == original
-    assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert migrate_file(path, apply=True) == []
-    assert len(list((tmp_path / "config_back").iterdir())) == 1
-
-
-def test_migration_existing_kb_wins_and_corrupt_file_is_not_written(tmp_path: Path) -> None:
-    text = "[references]\nmax_bytes = 480000\nmax_kb = 100.5\n"
-    result, changes = migrate_text(text)
-    assert len(changes) == 1
-    assert tomllib.loads(result)["references"] == {"max_kb": 100.5}
-    path = tmp_path / "config.toml"
-    path.write_text('[references]\nmax_bytes = "broken"\n')
-    with pytest.raises(ValueError):
-        migrate_file(path, apply=True)
-    assert not (tmp_path / "config_back").exists()
 
 
 def test_static_passthrough_and_independent_delivery_budget() -> None:
@@ -147,13 +109,6 @@ def test_at_limit_and_large_dimensions_under_limit_are_unchanged() -> None:
     assert result.data == data and not result.metadata["compressed"]
     result = prepare_delivery_image(data, "image/png", {"max_kb": 1024})
     assert result.data == data and not result.metadata["compressed"]
-
-
-@pytest.mark.parametrize("value", [0.0001, 500.0001, float("nan"), float("inf"), True])
-def test_migration_rejects_invalid_existing_reference_kb(value: object) -> None:
-    literal = str(value).lower()
-    with pytest.raises(ValueError):
-        migrate_text(f"[references]\nmax_bytes = 480000\nmax_kb = {literal}\n")
 
 
 @pytest.mark.asyncio
